@@ -19,6 +19,7 @@ struct MachinesPage: View {
     /// This Mac's provider: its fans, findings, bulk Stop… and details.
     let mac: MacHealthPage
     var view: ModuleView? = .machines
+    var filteringSensors = false
     var onView: (ModuleView) -> Void = { _ in }
     /// A click selects the row and opens its detail.
     var onOpen: (String) -> Void = { _ in }
@@ -35,15 +36,18 @@ struct MachinesPage: View {
     /// under This Mac.
     private var lines: [MachineLine] {
         MachineLine.lines(servers: store.serverMetrics, firing: firing, mac: mac.health.status, fans: mac.fanStore,
-                          guests: true)
+                          guests: true, includeUnavailableMac: true)
             .filter { line in
+                let isLocal = line.id == PaletteMode.thisMac
+                if isLocal, filteringSensors { return true }
                 let server = store.serverMetrics.first { Self.objectID($0) == line.id }
-                return matches(line.name, server?.instance, server?.vmHost, line.id == PaletteMode.thisMac ? "mac" : nil)
+                return matches(line.name, server?.instance, server?.vmHost, isLocal ? "mac" : nil)
             }
     }
 
     private var showsFans: Bool {
-        mac.fansShown && matches("Fans & sensors", "fans", "mac") && lines.contains { $0.id == PaletteMode.thisMac }
+        mac.fansShown && (filteringSensors || matches("Fans & sensors", "fans", "mac"))
+            && lines.contains { $0.id == PaletteMode.thisMac }
     }
 
     /// The firing alerts about `server` itself (its instance, or a guest's own).

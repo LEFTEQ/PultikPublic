@@ -53,6 +53,25 @@ impl Default for Palette {
     }
 }
 
+impl Palette {
+    /// Every colour at `alpha` times its own: the inks a fading item's text is set in.
+    pub fn faded(&self, alpha: f32) -> Palette {
+        let f = |c: Rgba| c.with_alpha(c.a * alpha);
+        Palette {
+            background: f(self.background),
+            band: f(self.band),
+            foreground: f(self.foreground),
+            muted: f(self.muted),
+            grid: f(self.grid),
+            data: f(self.data),
+            ok: f(self.ok),
+            danger: f(self.danger),
+            warning: f(self.warning),
+            accent: f(self.accent),
+        }
+    }
+}
+
 /// What the engine needs to know of a lens beyond its marks.
 #[derive(Debug, Clone, Copy)]
 pub struct LensSpec {

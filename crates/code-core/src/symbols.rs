@@ -401,7 +401,12 @@ pub fn imports(text: &str, language: Language, path: &str) -> Vec<String> {
                 }
             }
         }
-        Language::Html | Language::Json | Language::Yaml | Language::Markdown | Language::Bash => {}
+        Language::Html
+        | Language::Json
+        | Language::Yaml
+        | Language::Markdown
+        | Language::Bash
+        | Language::Swift => {}
     }
     let mut seen = HashSet::new();
     found

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -294,5 +295,309 @@ func TestTeamPublisherReadsAreSeparateFromPublicReads(t *testing.T) {
 	}
 	if publisherReads != 3 || publicReads != 2 {
 		t.Fatalf("publisher=%d public=%d", publisherReads, publicReads)
+	}
+}
+
+func TestTrainAppsAcceptsUpdateFilesPerApp(t *testing.T) {
+	var m manifest
+	src := `
+version: 1.0.0
+apps:
+  - app: desktop
+    artifact: release/*.zip
+    update_files: [release/latest-mac.yml, release/*.zip.blockmap]
+  - app: cli
+    artifact: dist/cli.tar.gz
+`
+	if err := yaml.Unmarshal([]byte(src), &m); err != nil {
+		t.Fatal(err)
+	}
+	apps, err := trainApps(m, "release.yaml", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(apps[0].UpdateFiles, ","); got != "release/latest-mac.yml,release/*.zip.blockmap" || len(apps[1].UpdateFiles) != 0 {
+		t.Fatalf("update_files = %q / %q", apps[0].UpdateFiles, apps[1].UpdateFiles)
+	}
+
+	top := manifest{UpdateFiles: []string{"x.yml"}, Apps: []manifest{{App: "desktop", Artifact: "app.zip"}}}
+	if _, err := trainApps(top, "release.yaml", ""); err == nil || !strings.Contains(err.Error(), "update_files") {
+		t.Fatalf("a train-wide update_files was accepted: %v", err)
+	}
+	for _, bad := range []string{"", "  ", "release/[.yml"} {
+		if _, err := trainApps(manifest{App: "desktop", Artifact: "app.zip", UpdateFiles: []string{bad}}, "release.yaml", ""); err == nil {
+			t.Fatalf("pattern %q was accepted", bad)
+		}
+	}
+}
+
+func TestResolveUpdateFilesRefusesBeforeUpload(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		files    []string
+		patterns []string
+		audience string
+		want     string
+	}{
+		{"no match", []string{"latest-mac.yml"}, []string{"latest-mac.yml", "*.blockmap"}, "", `"*.blockmap" matches no file`},
+		{"artifact name", []string{"app.zip"}, []string{"*.zip"}, "", "would replace the artifact"},
+		{"release.json", []string{"out/release.json"}, []string{"out/*.json"}, "", "would replace the release metadata"},
+		{"icon", []string{"out/icon.png"}, []string{"out/*.png"}, "", "would replace the icon"},
+		{"team index", []string{"out/index.html"}, []string{"out/*.html"}, "team", "index page"},
+		{"invalid name", []string{"out/latest mac.yml"}, []string{"out/*.yml"}, "", "only accepts names matching"},
+		{"hidden name", []string{"out/.latest.yml"}, []string{"out/.*.yml"}, "", "only accepts names matching"},
+		{"same file twice", []string{"latest-mac.yml"}, []string{"latest-mac.yml", "*.yml"}, "", "would both upload as latest-mac.yml"},
+		{"same base name", []string{"a/latest-mac.yml", "b/latest-mac.yml"}, []string{"*/latest-mac.yml"}, "", "would both upload as latest-mac.yml"},
+		{"directory", []string{"out/feed/x"}, []string{"out/feed"}, "", "not a file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, f := range append([]string{"app.zip"}, tc.files...) {
+				path := filepath.Join(dir, f)
+				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m := manifest{App: "desktop", Artifact: "app.zip", UpdateFiles: tc.patterns, Audience: tc.audience}
+			if _, err := resolveUpdateFiles(dir, m, "app.zip"); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+
+	// A pattern that matches nothing fails the whole ship before any upload
+	// (the overwrite check may read the inventory; that GET is not an upload).
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			requests++
+		}
+		w.Write([]byte(`{"apps":[]}`)) // the inventory: nothing shipped yet
+	}))
+	defer server.Close()
+	t.Setenv("PULTIK_BASE", server.URL)
+	t.Setenv("PULTIK_TOKEN", "fixture-publisher")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "app.zip"), []byte("fixture artifact"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "release.yaml")
+	if err := os.WriteFile(file, []byte("version: 1.0.0\napp: desktop\nartifact: app.zip\nupdate_files: [latest-mac.yml]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := ship([]string{"-f", file, "--skip-build", "--allow-overwrite", "--notes", "fixture notes", "--yes"})
+	if err == nil || !strings.Contains(err.Error(), `"latest-mac.yml" matches no file`) || requests != 0 {
+		t.Fatalf("err=%v, requests=%d; a missing update file must fail before any upload", err, requests)
+	}
+}
+
+// A train stages every app before it uploads any: the second app's missing
+// feed fails the ship while the first app is not on the counter.
+func TestShipTrainChecksEveryAppBeforeAnyUpload(t *testing.T) {
+	uploads := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			uploads++
+		}
+		w.Write([]byte(`{"apps":[]}`)) // the inventory: nothing shipped yet
+	}))
+	defer server.Close()
+	t.Setenv("PULTIK_BASE", server.URL)
+	t.Setenv("PULTIK_TOKEN", "fixture-publisher")
+	dir := t.TempDir()
+	for _, name := range []string{"first.zip", "second.zip"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("fixture artifact"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file := filepath.Join(dir, "release.yaml")
+	body := "version: 1.0.0\napps:\n  - app: first\n    artifact: first.zip\n  - app: second\n    artifact: second.zip\n    update_files: [latest-mac.yml]\n"
+	if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := ship([]string{"-f", file, "--skip-build", "--allow-overwrite", "--notes", "fixture notes", "--yes"})
+	if err == nil || !strings.Contains(err.Error(), `"latest-mac.yml" matches no file`) || uploads != 0 {
+		t.Fatalf("err=%v, uploads=%d; the second app's missing feed must fail before the first app uploads", err, uploads)
+	}
+}
+
+// The updater guard fails closed: an unreadable inventory stops the ship
+// before any upload, since it cannot prove the version is new.
+func TestShipUpdaterStopsOnUnreadableInventory(t *testing.T) {
+	for _, answer := range []struct {
+		status int
+		body   string
+	}{{http.StatusBadGateway, ""}, {http.StatusOK, "{}"}, {http.StatusOK, "null"}, {http.StatusOK, `{"apps":null}`}, {http.StatusOK, `{"apps":[]} trailing`}} {
+		t.Run(fmt.Sprintf("%d %s", answer.status, answer.body), func(t *testing.T) {
+			shipUpdaterAgainstInventory(t, answer.status, answer.body)
+		})
+	}
+}
+
+func shipUpdaterAgainstInventory(t *testing.T, status int, inventory string) {
+	uploads := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			uploads++
+		}
+		w.WriteHeader(status)
+		w.Write([]byte(inventory))
+	}))
+	defer server.Close()
+	t.Setenv("PULTIK_BASE", server.URL)
+	t.Setenv("PULTIK_TOKEN", "fixture-publisher")
+	dir := t.TempDir()
+	for _, name := range []string{"app.zip", "latest-mac.yml"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file := filepath.Join(dir, "release.yaml")
+	if err := os.WriteFile(file, []byte("version: 1.0.0\napp: desktop\nartifact: app.zip\nupdate_files: [latest-mac.yml]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, flags := range [][]string{{}, {"--allow-overwrite"}} {
+		args := append([]string{"-f", file, "--skip-build", "--notes", "fixture notes", "--yes"}, flags...)
+		err := ship(args)
+		if err == nil || !strings.Contains(err.Error(), "cannot read the counter's inventory") || uploads != 0 {
+			t.Fatalf("flags %v: err=%v, uploads=%d; an unreadable inventory must stop an updater release", flags, err, uploads)
+		}
+	}
+}
+
+// A train uploads the bytes it checked: a later app's build that deletes or
+// rewrites an earlier app's output does not change what that app ships.
+func TestShipTrainUploadsStagedCopies(t *testing.T) {
+	bodies := map[string]string{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.Write([]byte(`{"apps":[]}`))
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		bodies[r.URL.Path] = string(raw)
+	}))
+	defer server.Close()
+	t.Setenv("PULTIK_BASE", server.URL)
+	t.Setenv("PULTIK_TOKEN", "fixture-publisher")
+	dir := t.TempDir()
+	file := filepath.Join(dir, "release.yaml")
+	body := "version: 1.0.0\napps:\n" +
+		"  - app: first\n    artifact: out/first.zip\n    update_files: [out/first.yml]\n    build: mkdir -p out && printf first-zip > out/first.zip && printf first-feed > out/first.yml\n" +
+		"  - app: second\n    artifact: out/second.zip\n    build: rm -rf out && mkdir -p out && printf second-zip > out/second.zip\n"
+	if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ship([]string{"-f", file, "--notes", "fixture notes", "--yes"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := bodies["/api/releases/first/1.0.0/artifact/first.zip"]; got != "first-zip" {
+		t.Fatalf("first.zip uploaded %q; want the staged bytes", got)
+	}
+	if got := bodies["/api/releases/first/1.0.0/artifact/first.yml"]; got != "first-feed" {
+		t.Fatalf("first.yml uploaded %q; want the staged bytes", got)
+	}
+	if got := bodies["/api/releases/second/1.0.0/artifact/second.zip"]; got != "second-zip" {
+		t.Fatalf("second.zip uploaded %q", got)
+	}
+}
+
+// --allow-overwrite never replaces a published version of an app with
+// update_files: its feed and zip would change under live updaters.
+func TestShipRefusesOverwriteWithUpdateFiles(t *testing.T) {
+	uploads := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			uploads++
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"apps":[{"id":"desktop","releases":[{"app":"desktop","version":"1.0.0"}]}]}`))
+	}))
+	defer server.Close()
+	t.Setenv("PULTIK_BASE", server.URL)
+	t.Setenv("PULTIK_TOKEN", "fixture-publisher")
+	dir := t.TempDir()
+	for _, name := range []string{"app.zip", "latest-mac.yml"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file := filepath.Join(dir, "release.yaml")
+	if err := os.WriteFile(file, []byte("version: 1.0.0\napp: desktop\nartifact: app.zip\nupdate_files: [latest-mac.yml]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := ship([]string{"-f", file, "--skip-build", "--allow-overwrite", "--notes", "fixture notes", "--yes"})
+	if err == nil || !strings.Contains(err.Error(), "never replaced in place") || uploads != 0 {
+		t.Fatalf("err=%v, uploads=%d; an updater release must not be overwritten in place", err, uploads)
+	}
+}
+
+func TestShipUploadsUpdateFilesBeforeReleaseJSON(t *testing.T) {
+	for _, dryRun := range []bool{false, true} {
+		var order []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.URL.Path == "/api/releases" {
+				w.Write([]byte(`{"apps":[]}`)) // the overwrite check's inventory read: nothing shipped yet
+				return
+			}
+			if r.Method != http.MethodPut {
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				w.WriteHeader(404)
+				return
+			}
+			switch name := strings.TrimPrefix(r.URL.Path, "/api/releases/desktop/1.0.0"); name {
+			case "":
+				order = append(order, "release.json")
+			default:
+				order = append(order, strings.TrimPrefix(name, "/artifact/"))
+			}
+		}))
+		t.Setenv("PULTIK_BASE", server.URL)
+		t.Setenv("PULTIK_TOKEN", "fixture-publisher")
+		dir := t.TempDir()
+		// The build writes the update files, so they only exist once it ran.
+		m := manifest{
+			App: "desktop", Artifact: "release/*.zip", IconFile: "icon.png",
+			Build:       "mkdir -p release && printf zip > release/App-1.0.0-mac.zip && printf feed > release/latest-mac.yml && printf map > release/App-1.0.0-mac.zip.blockmap",
+			UpdateFiles: []string{"release/latest-mac.yml", "release/*.zip.blockmap"},
+		}
+		if err := os.WriteFile(filepath.Join(dir, "icon.png"), []byte("png"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		apps, err := trainApps(m, "release.yaml", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		o := shipOpts{allowOverwrite: true, notesGiven: true, notesMode: "fixture notes", yes: true, dryRun: dryRun}
+		job, err := prepareShip(apps[0], "1.0.0", dir, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := publishShip(job, "1.0.0", dir, o)
+		server.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(result.UpdateFiles) != 2 || result.UpdateFiles[0].Name != "latest-mac.yml" || result.UpdateFiles[0].Size != 4 || result.UpdateFiles[1].Name != "App-1.0.0-mac.zip.blockmap" {
+			t.Fatalf("result update files = %+v", result.UpdateFiles)
+		}
+		encoded, err := json.Marshal(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(encoded), `"update_files":[{"name":"latest-mac.yml","size":4,`) {
+			t.Fatalf("update files missing from the JSON result: %s", encoded)
+		}
+		want := "App-1.0.0-mac.zip,latest-mac.yml,App-1.0.0-mac.zip.blockmap,icon.png,release.json"
+		if dryRun {
+			want = ""
+		}
+		if got := strings.Join(order, ","); got != want {
+			t.Fatalf("dry run %v: upload order = %q, want %q (release.json last)", dryRun, got, want)
+		}
 	}
 }

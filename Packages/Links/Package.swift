@@ -6,7 +6,7 @@ import PackageDescription
 // names no shell: the app that owns the shell's brand passes its scheme in. README.md.
 let package = Package(
     name: "Links",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v14), .iOS(.v17)],
     products: [.library(name: "Links", targets: ["Links"])],
     targets: [
         .target(name: "Links"),

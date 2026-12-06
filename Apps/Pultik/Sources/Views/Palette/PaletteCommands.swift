@@ -383,7 +383,7 @@ extension StatusPanelView {
             items.append(PaletteItem(id: "slash:\(command.name)") { completeSlash(command) })
         }
         for mode in modePickerMatches {
-            items.append(PaletteItem(id: "mode:\(mode.rawValue)") { enterMode(mode) })
+            items.append(PaletteItem(id: "mode:\(mode.rawValue)", keepsSelection: mode.opens != nil) { enterMode(mode) })
         }
         if !items.isEmpty { return items } // a completion card owns the keyboard
         if let project = store.matchProject(query) {

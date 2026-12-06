@@ -11,8 +11,10 @@
 
 use super::LensSpec;
 use crate::density::FoldRules;
+use crate::drag::DragRule;
 use crate::geometry::ZoomPolicy;
 use crate::layout::{GroupSpec, ROW_PITCH, RowSpec};
+use crate::link::Link;
 use crate::mark::{Band, Cap, Line, Mark, Paint, Shape, Span, Stretch};
 use crate::time::{DAY_MS, Ms};
 use crate::timeline::Timeline;
@@ -67,6 +69,8 @@ pub struct Plan {
     pub bands: Vec<PlanBand>,
     /// Vertical lines across every lane; now is the engine's own.
     pub lines: Vec<Line>,
+    /// Dependencies between items, blocker to blocked, routed by the engine ([`crate::link`]).
+    pub links: Vec<Link>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +87,9 @@ pub struct Item {
     /// Its accessible name.
     pub label: Arc<str>,
     pub kind: ItemKind,
+    /// What a drag may change of it (`None`: it never moves by hand); its `lanes` must be
+    /// listed ones.
+    pub drag: Option<DragRule>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -103,6 +110,9 @@ pub struct Bar {
     pub cap: Option<Cap>,
     /// Written inside the bar where it fits, else left out.
     pub text: Option<Arc<str>>,
+    /// Written whole instead of `text` when the bar is too narrow for `text` but not for this
+    /// (a task's key), never cut or ended with an ellipsis; narrower still, nothing.
+    pub short: Option<Arc<str>>,
 }
 
 /// A point with its text beside it; with no `at` it is parked just after now.
@@ -159,6 +169,11 @@ pub enum PlanError {
     BandRange {
         band: Arc<str>,
     },
+    /// A link names an item the plan does not hold, or links an item to itself.
+    LinkEnd {
+        from: Arc<str>,
+        to: Arc<str>,
+    },
 }
 
 impl std::fmt::Display for PlanError {
@@ -199,6 +214,10 @@ impl std::fmt::Display for PlanError {
             PlanError::BandRange { band } => {
                 write!(f, "band {band:?} ends before it starts; pass from <= to")
             }
+            PlanError::LinkEnd { from, to } => write!(
+                f,
+                "link {from:?} → {to:?} names no item of the plan or links an item to itself; link two listed items by their ids"
+            ),
         }
     }
 }
@@ -259,6 +278,13 @@ impl Plan {
                 });
             }
             lane_known(&it.id, &it.lane)?;
+            for lane in it
+                .drag
+                .iter()
+                .flat_map(|d| d.lanes.iter().flat_map(|ls| ls.iter()))
+            {
+                lane_known(&it.id, lane)?;
+            }
             match &it.kind {
                 ItemKind::Bar(b) => {
                     if b.stretches.is_empty() {
@@ -305,6 +331,15 @@ impl Plan {
         for l in &self.lines {
             finite(&l.key, l.at)?;
         }
+        let ids: HashSet<&str> = self.items.iter().map(|it| &*it.id).collect();
+        for l in &self.links {
+            if l.from == l.to || !ids.contains(&*l.from) || !ids.contains(&*l.to) {
+                return Err(PlanError::LinkEnd {
+                    from: l.from.clone(),
+                    to: l.to.clone(),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -318,9 +353,13 @@ impl Plan {
         let mut marks = Vec::with_capacity(self.items.len());
         let mut parked = Vec::new();
         let mut names = HashMap::with_capacity(self.items.len());
+        let mut rules = HashMap::new();
         let mut reach: Ms = 0.0;
         for it in &self.items {
             names.insert(it.id.clone(), it.label.clone());
+            if let Some(rule) = &it.drag {
+                rules.insert(it.id.clone(), rule.clone());
+            }
             let mark = |start: Ms, end: Option<Ms>, live: bool, paint: Paint| Mark {
                 id: it.id.clone(),
                 row: it.lane.clone(),
@@ -361,7 +400,8 @@ impl Plan {
                             lead: p.muted,
                             wait: None,
                             core: None,
-                            text: b.text.iter().cloned().collect(),
+                            // Shortest first: the short text is the fallback.
+                            text: b.short.iter().chain(&b.text).cloned().collect(),
                             ink: p.foreground,
                             stretches: b.stretches.clone(),
                             cap: b.cap,
@@ -394,6 +434,7 @@ impl Plan {
         t.set_marks(marks);
         t.set_parked(parked);
         t.set_names(names);
+        t.set_drag_rules(rules);
         t.set_bins(Vec::new());
         t.set_schedules(Vec::new());
         t.set_bands(
@@ -410,6 +451,7 @@ impl Plan {
                 .collect(),
         );
         t.set_lines(self.lines.clone());
+        t.set_links(self.links.clone());
         Ok(())
     }
 }

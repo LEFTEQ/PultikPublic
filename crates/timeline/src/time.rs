@@ -215,6 +215,10 @@ pub struct Words {
     pub weekdays: [Arc<str>; 7],
     /// January first.
     pub months: [Arc<str>; 12],
+    /// Month names as a month tick writes them on their own (`{ms}`: "Jan", cs "led", ja "1月").
+    pub months_alone: [Arc<str>; 12],
+    /// Month names as a month-and-year label writes them (`{my}`: "Jan", cs "leden", ja "1").
+    pub months_year: [Arc<str>; 12],
     /// Before and after noon.
     pub day_periods: [Arc<str>; 2],
     /// The decimal separator of a span's number.
@@ -227,6 +231,12 @@ pub struct Words {
     pub tick_day: Arc<str>,
     /// A tick a week or more apart ("25 Oct").
     pub tick_week: Arc<str>,
+    /// Calendar ticks ([`Clock::calendar`]): a month ("Feb"), a month opening a year ("Jan
+    /// 2027"), a quarter (`{q}` its number: "Q2 2027") and a year ("2027").
+    pub tick_month: Arc<str>,
+    pub tick_month_year: Arc<str>,
+    pub tick_quarter: Arc<str>,
+    pub tick_year: Arc<str>,
     /// The zoom: minutes, hours or days per screen.
     pub span_min: Arc<str>,
     pub span_h: Arc<str>,
@@ -252,19 +262,24 @@ impl Words {
         static EN: OnceLock<Words> = OnceLock::new();
         EN.get_or_init(|| {
             let a = |s: &str| -> Arc<str> { s.into() };
+            let months = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
             Words {
                 weekdays: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map(a),
-                months: [
-                    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
-                    "Dec",
-                ]
-                .map(a),
+                months: months.map(a),
+                months_alone: months.map(a),
+                months_year: months.map(a),
                 day_periods: ["AM", "PM"].map(a),
                 decimal: '.',
                 tick_time: a("{HH}:{mm}"),
                 tick_midnight: a("{wd} {d} {mon}"),
                 tick_day: a("{wd} {d}"),
                 tick_week: a("{d} {mon}"),
+                tick_month: a("{ms}"),
+                tick_month_year: a("{my} {y}"),
+                tick_quarter: a("Q{q} {y}"),
+                tick_year: a("{y}"),
                 span_min: a("{n} min per screen"),
                 span_h: a("{n} h per screen"),
                 span_d: a("{n} d per screen"),
@@ -294,6 +309,9 @@ impl Words {
                 "d" => push_num(out, l.day, 1),
                 "dd" => push_num(out, l.day, 2),
                 "mon" => out.push_str(&self.months[(l.month as usize + 11) % 12]),
+                "ms" => out.push_str(&self.months_alone[(l.month as usize + 11) % 12]),
+                "my" => out.push_str(&self.months_year[(l.month as usize + 11) % 12]),
+                "q" => push_num(out, l.month.div_ceil(3), 1),
                 "m" => push_num(out, l.month, 1),
                 "y" => out.push_str(&l.year.to_string()),
                 "H" => push_num(out, l.hour, 1),
@@ -430,11 +448,16 @@ fn fill(template: &str, mut write: impl FnMut(&str, &mut String) -> bool) -> Str
     out
 }
 
-/// The clock a timeline reads: its zone and its words. The default is Prague in English.
+/// The clock a timeline reads: its zone and its words, and whether ticks past two weeks apart
+/// fall on the calendar. The default is Prague in English, ticked as both native apps draw it.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Clock {
     pub zone: Zone,
     pub words: Arc<Words>,
+    /// Past a fortnight the axis ticks local months, quarters and years (each on its first day
+    /// at local midnight) instead of 30-day steps, and its week ticks fall on Mondays: a plan's
+    /// scale ([`ticks_in`]).
+    pub calendar: bool,
 }
 
 /// "14:05", Prague.
@@ -475,7 +498,7 @@ pub const TICK_GAP_PX: f64 = 86.0;
 pub struct Tick {
     pub t: Ms,
     pub label: String,
-    /// Local midnight: drawn stronger.
+    /// Local midnight (on the calendar: the first of a year): drawn stronger.
     pub day: bool,
 }
 
@@ -488,16 +511,24 @@ pub fn ticks_between(from: Ms, to: Ms, scale: f64) -> Vec<Tick> {
 /// tick takes the offset of its own instant, so a window across a DST change keeps its labels
 /// on the local hour.
 pub fn ticks_in(from: Ms, to: Ms, scale: f64, clock: &Clock) -> Vec<Tick> {
-    let step_min = STEPS_MIN
-        .into_iter()
-        .find(|s| s * MIN_MS * scale >= TICK_GAP_PX)
-        .unwrap_or(43200.0);
+    let fits = |s: f64| s * MIN_MS * scale >= TICK_GAP_PX;
+    // Past a fortnight a calendar clock ticks months, quarters and years.
+    if clock.calendar && !STEPS_MIN[..15].iter().any(|&s| fits(s)) {
+        return calendar_ticks(from, to, scale, clock);
+    }
+    let step_min = STEPS_MIN.into_iter().find(|&s| fits(s)).unwrap_or(43200.0);
     let step = step_min * MIN_MS;
     let zone = &clock.zone;
     let words = &clock.words;
     let off = f64::from(zone.offset_min(from)) * MIN_MS;
     let mut out = Vec::new();
-    let mut lt = ((from + off) / step).ceil() * step;
+    // The epoch was a Thursday: on the calendar, week ticks fall four days later, on Mondays.
+    let origin = if clock.calendar && step_min >= 10080.0 {
+        4.0 * DAY_MS
+    } else {
+        0.0
+    };
+    let mut lt = ((from + off - origin) / step).ceil() * step + origin;
     while lt - off < to {
         let t = lt - f64::from(zone.offset_min(lt - off)) * MIN_MS;
         lt += step;
@@ -520,6 +551,58 @@ pub fn ticks_in(from: Ms, to: Ms, scale: f64, clock: &Clock) -> Vec<Tick> {
             t,
             label: words.date(template, &l),
             day,
+        });
+    }
+    out
+}
+
+/// Calendar steps past a fortnight, in months: a month, a quarter, a year, then two, five and
+/// ten years.
+const MONTH_STEPS: [i64; 6] = [1, 3, 12, 24, 60, 120];
+/// A month's mean length, for the step a scale leaves room for.
+const MONTH_MS: Ms = 30.436_875 * DAY_MS;
+
+/// The instant `zone`'s wall clock reads local midnight of day 1 of `month` in `year`.
+pub fn month_start(year: i64, month: u32, zone: &Zone) -> Ms {
+    let naive = days_from_civil(year, month, 1) as f64 * DAY_MS;
+    // The offset at the instant itself: guess with the naive one, then settle.
+    let guess = naive - f64::from(zone.offset_min(naive)) * MIN_MS;
+    naive - f64::from(zone.offset_min(guess)) * MIN_MS
+}
+
+/// Ticks on the first of every month, quarter (January, April, July, October) or year, at local
+/// midnight in the clock's zone: the first step of [`MONTH_STEPS`] that leaves
+/// [`TICK_GAP_PX`] between ticks. A month opening a year and every year tick are drawn stronger.
+fn calendar_ticks(from: Ms, to: Ms, scale: f64, clock: &Clock) -> Vec<Tick> {
+    let step = MONTH_STEPS
+        .into_iter()
+        .find(|&m| m as f64 * MONTH_MS * scale >= TICK_GAP_PX)
+        .unwrap_or(MONTH_STEPS[5]);
+    let (zone, words) = (&clock.zone, &clock.words);
+    let l = local_in(from, zone);
+    // Months since year 0, rounded down to the step (a quarter opens in Jan, Apr, Jul, Oct).
+    let mut k = (l.year * 12 + i64::from(l.month) - 1).div_euclid(step) * step;
+    let mut out = Vec::new();
+    loop {
+        let (year, month) = (k.div_euclid(12), (k.rem_euclid(12) + 1) as u32);
+        k += step;
+        let t = month_start(year, month, zone);
+        if t < from {
+            continue;
+        }
+        if t >= to {
+            break;
+        }
+        let template = match step {
+            1 if month == 1 => &words.tick_month_year,
+            1 => &words.tick_month,
+            3 => &words.tick_quarter,
+            _ => &words.tick_year,
+        };
+        out.push(Tick {
+            t,
+            label: words.date(template, &local_in(t, zone)),
+            day: month == 1,
         });
     }
     out
@@ -624,6 +707,7 @@ mod tests {
         let clock = Clock {
             zone: z,
             words: Arc::new(Words::default()),
+            calendar: false,
         };
         // Local midnight of 1 Nov is 04:00 UTC (still EDT); hourly ticks then read 01:00 (EDT)
         // and 02:00 (EST): the repeated hour gets one tick, every tick advances.
@@ -641,6 +725,152 @@ mod tests {
         assert_eq!(local(from).hour, 5);
         assert_eq!(local_in(from, &clock.zone).hour, 0);
         assert_eq!(local_in(from, &Zone::Fixed(0)).hour, 4);
+    }
+
+    /// Two years across 900 points: a quarter is the first calendar step with room.
+    const TWO_YEARS: f64 = 900.0 / (730.0 * DAY_MS);
+
+    fn calendar(zone: Zone, words: Words) -> Clock {
+        Clock {
+            zone,
+            words: Arc::new(words),
+            calendar: true,
+        }
+    }
+
+    #[test]
+    fn quarter_ticks_fall_on_local_midnight_of_their_first_day_in_any_zone() {
+        let from = utc(2026, 2, 10, 0, 0, 0);
+        for zone in [Zone::Prague, new_york()] {
+            let ticks = ticks_in(
+                from,
+                from + 730.0 * DAY_MS,
+                TWO_YEARS,
+                &calendar(zone.clone(), Words::default()),
+            );
+            assert!(ticks.len() >= 7, "{ticks:?}");
+            for t in &ticks {
+                let l = local_in(t.t, &zone);
+                assert_eq!((l.day, l.hour, l.minute), (1, 0, 0), "{t:?} in {zone:?}");
+                assert!([1, 4, 7, 10].contains(&l.month), "{t:?}");
+                assert_eq!(
+                    t.day,
+                    l.month == 1,
+                    "a year's first quarter is drawn stronger"
+                );
+            }
+            assert_eq!(ticks[0].label, "Q2 2026");
+            assert_eq!(ticks[3].label, "Q1 2027");
+        }
+        // New York's first of April starts four hours after UTC's (EDT), Prague's two before.
+        let ny = ticks_in(
+            from,
+            from + 90.0 * DAY_MS,
+            TWO_YEARS,
+            &calendar(new_york(), Words::default()),
+        );
+        assert_eq!(ny[0].t, utc(2026, 4, 1, 4, 0, 0));
+        let cz = ticks_in(
+            from,
+            from + 90.0 * DAY_MS,
+            TWO_YEARS,
+            &calendar(Zone::Prague, Words::default()),
+        );
+        assert_eq!(cz[0].t, utc(2026, 3, 31, 22, 0, 0));
+    }
+
+    #[test]
+    fn month_ticks_land_on_local_midnight_in_half_hour_and_far_east_zones() {
+        // India, Nepal, the Marquesas, Tonga and Kiritimati (UTC+14).
+        for off in [330, 345, -570, 780, 840] {
+            let zone = Zone::Fixed(off);
+            let from = utc(2026, 1, 20, 0, 0, 0);
+            let ticks = ticks_in(
+                from,
+                from + 300.0 * DAY_MS,
+                900.0 / (300.0 * DAY_MS),
+                &calendar(zone.clone(), Words::default()),
+            );
+            assert!(ticks.len() >= 9, "{off}: {ticks:?}");
+            for t in &ticks {
+                let l = local_in(t.t, &zone);
+                assert_eq!((l.day, l.hour, l.minute), (1, 0, 0), "{off}: {t:?}");
+            }
+            assert_eq!(
+                ticks[0].t,
+                utc(2026, 2, 1, 0, 0, 0) - f64::from(off) * MIN_MS,
+                "{off}"
+            );
+            assert_eq!(ticks[0].label, "Feb");
+        }
+    }
+
+    #[test]
+    fn calendar_ticks_follow_the_scale_in_the_hosts_words() {
+        let a = |s: &str| -> Arc<str> { s.into() };
+        let cs = Words {
+            months_alone: [
+                "led", "úno", "bře", "dub", "kvě", "čvn", "čvc", "srp", "zář", "říj", "lis", "pro",
+            ]
+            .map(a),
+            months_year: [
+                "leden",
+                "únor",
+                "březen",
+                "duben",
+                "květen",
+                "červen",
+                "červenec",
+                "srpen",
+                "září",
+                "říjen",
+                "listopad",
+                "prosinec",
+            ]
+            .map(a),
+            tick_quarter: a("{my} {y}"),
+            ..Words::default()
+        };
+        let from = utc(2026, 11, 10, 0, 0, 0);
+        let clock = calendar(Zone::Prague, cs);
+        let months = ticks_in(
+            from,
+            from + 120.0 * DAY_MS,
+            900.0 / (300.0 * DAY_MS),
+            &clock,
+        );
+        let labels: Vec<&str> = months.iter().map(|t| t.label.as_str()).collect();
+        assert_eq!(
+            &labels[..3],
+            ["pro", "leden 2027", "úno"],
+            "a month opening a year names it"
+        );
+        let quarters = ticks_in(from, from + 200.0 * DAY_MS, TWO_YEARS, &clock);
+        assert_eq!(
+            quarters[0].label, "leden 2027",
+            "the browser's quarter: its first month"
+        );
+        let years = ticks_in(
+            from,
+            from + 2000.0 * DAY_MS,
+            900.0 / (3650.0 * DAY_MS),
+            &clock,
+        );
+        assert!(
+            years.iter().all(|t| t.day && t.label.len() == 4),
+            "{years:?}"
+        );
+        // Without the calendar the same scale ticks every 30 days, as before.
+        let plain = ticks_in(
+            from,
+            from + 120.0 * DAY_MS,
+            900.0 / (300.0 * DAY_MS),
+            &Clock::default(),
+        );
+        assert!((plain[1].t - plain[0].t - 30.0 * DAY_MS).abs() < 2.0 * HOUR_MS);
+        // A calendar week starts on Monday.
+        let weeks = ticks_in(from, from + 60.0 * DAY_MS, 12.0 / DAY_MS, &clock);
+        assert!(weeks.iter().all(|t| local(t.t).weekday == 1), "{weeks:?}");
     }
 
     #[test]
@@ -688,6 +918,7 @@ mod tests {
         let clock = Clock {
             zone: Zone::Prague,
             words: Arc::new(cs.clone()),
+            calendar: false,
         };
         let from = prague(2026, 10, 25, 0, 0);
         let ticks = ticks_in(from, from + 3.0 * HOUR_MS, 120.0 / HOUR_MS, &clock);

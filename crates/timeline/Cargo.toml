@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 canvas-draw.workspace = true
 canvas-text.workspace = true
+# A bar's text splits into runs by ink between grapheme clusters, never inside one.
+unicode-segmentation.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

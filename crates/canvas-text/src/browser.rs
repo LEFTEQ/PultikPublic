@@ -3,9 +3,9 @@
 //! ligatures, combining marks and contextual scripts must not be rasterized separately.
 
 use crate::atlas::{GlyphKey, RasterGlyph};
+use crate::runs::Runs;
 use crate::term::{RunGlyph, TermMetrics};
 use crate::{FontSpec, Metrics, ShapedGlyph, ShapedLine, Weight};
-use std::collections::HashMap;
 use wasm_bindgen::JsCast;
 use web_sys::{CanvasRenderingContext2d, ContextAttributes2d, HtmlCanvasElement};
 
@@ -34,8 +34,7 @@ pub(crate) struct Platform {
     context: CanvasRenderingContext2d,
     selected: Option<(u16, f32)>,
     faces: Vec<Face>,
-    runs: Vec<String>,
-    run_ids: HashMap<String, u32>,
+    runs: Runs,
     mono: String,
     /// The UI face's CSS family list (`TextSystem::set_ui_family`).
     ui: String,
@@ -64,8 +63,7 @@ impl Platform {
             context,
             selected: None,
             faces: Vec::new(),
-            runs: Vec::new(),
-            run_ids: HashMap::new(),
+            runs: Runs::default(),
             mono: "monospace".into(),
             ui: "sans-serif".into(),
         }
@@ -153,15 +151,7 @@ impl Platform {
             .expect("measure run")
             .width() as f32;
         let metrics = self.metrics(spec);
-        let glyph = match self.run_ids.get(text) {
-            Some(&id) => id,
-            None => {
-                let id = u32::try_from(self.runs.len()).expect("browser run registry exhausted");
-                self.runs.push(text.into());
-                self.run_ids.insert(text.into(), id);
-                id
-            }
-        };
+        let glyph = self.runs.id(text);
         let mut carets = vec![0.0];
         for (i, c) in text.char_indices() {
             carets.push(
@@ -215,12 +205,20 @@ impl Platform {
         }
     }
 
+    /// Forget every run shaped so far; no id is given again (the caller drops the shapes and the
+    /// atlas they keyed, moving its generation).
+    pub(crate) fn forget_runs(&mut self) {
+        self.runs.forget();
+    }
+
     pub(crate) fn rasterize(&mut self, key: &GlyphKey) -> RasterGlyph {
+        // A key shaped before the runs were forgotten names no run, never a later one (the atlas
+        // generation moved, so its holder shapes again): nothing to draw.
+        let Some(run) = self.runs.get(key.glyph).map(str::to_owned) else {
+            return RasterGlyph::empty();
+        };
         self.select(key.font, key.size_px());
-        let m = self
-            .context
-            .measure_text(&self.runs[key.glyph as usize])
-            .expect("measure ink bounds");
+        let m = self.context.measure_text(&run).expect("measure ink bounds");
         let sub = f64::from(key.subpixel) * 0.25;
         let left = (sub - m.actual_bounding_box_left()).floor() as i32 - 1;
         let right = (sub + m.actual_bounding_box_right()).ceil() as i32 + 1;
@@ -250,11 +248,7 @@ impl Platform {
         self.context
             .clear_rect(0.0, 0.0, f64::from(width), f64::from(height));
         self.context
-            .fill_text(
-                &self.runs[key.glyph as usize],
-                -f64::from(left) + sub,
-                f64::from(top),
-            )
+            .fill_text(&run, -f64::from(left) + sub, f64::from(top))
             .expect("rasterize text run");
         let rgba = self
             .context

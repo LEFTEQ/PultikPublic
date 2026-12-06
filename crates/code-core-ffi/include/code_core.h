@@ -98,6 +98,8 @@
 
 #define CODE_CORE_LANGUAGE_PHP 10
 
+#define CODE_CORE_LANGUAGE_SWIFT 11
+
 // A tag defines its name.
 #define CODE_CORE_TAG_DEFINITION 0
 

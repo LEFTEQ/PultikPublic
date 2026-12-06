@@ -133,6 +133,92 @@ pub struct Mark {
     pub paint: Paint,
 }
 
+impl Mark {
+    /// This mark `dt` later: every instant it holds moved (an open bar's last stretch still
+    /// reaches now). What a dragged or gliding item is drawn as.
+    pub fn shifted(&self, dt: Ms) -> Mark {
+        let mut m = self.clone();
+        if dt == 0.0 {
+            return m;
+        }
+        m.start += dt;
+        m.outcome += dt;
+        m.end = m.end.map(|t| t + dt);
+        if let Some(s) = &mut m.paint.span {
+            s.run = s.run.map(|t| t + dt);
+            s.end = s.end.map(|t| t + dt);
+            for st in &mut s.stretches {
+                st.from += dt;
+                st.to += dt;
+            }
+            if let Some(c) = &mut s.cap {
+                c.at += dt;
+            }
+        }
+        m
+    }
+
+    /// This mark with its start `dt` later and its end `dt1` later: a bar's edge moved (an edge
+    /// drag, its held drop, its glide). Every instant inside the bar keeps its place in it (its
+    /// stretches stretch with it, its cap stays at its end). A mark with no end, or with both
+    /// ends moved alike, is [`Mark::shifted`].
+    pub fn resized(&self, dt: Ms, dt1: Ms) -> Mark {
+        let Some(end) = self.end.filter(|&e| e > self.start && dt1 != dt) else {
+            return self.shifted(dt);
+        };
+        let (s0, s1) = (self.start + dt, end + dt1);
+        let k = (s1 - s0) / (end - self.start);
+        let start = self.start;
+        let map = |t: Ms| s0 + (t - start) * k;
+        let mut m = self.clone();
+        m.start = s0;
+        m.outcome = map(m.outcome);
+        m.end = Some(s1);
+        if let Some(s) = &mut m.paint.span {
+            s.run = s.run.map(map);
+            s.end = s.end.map(map);
+            for st in &mut s.stretches {
+                st.from = map(st.from);
+                st.to = map(st.to);
+            }
+            if let Some(c) = &mut s.cap {
+                c.at = map(c.at);
+            }
+        }
+        m
+    }
+
+    /// This mark with every colour it paints at `alpha` times its own (a fade).
+    pub fn faded(&self, alpha: f32) -> Mark {
+        let mut m = self.clone();
+        if alpha >= 1.0 {
+            return m;
+        }
+        let f = |c: Rgba| c.with_alpha(c.a * alpha);
+        let p = &mut m.paint;
+        p.fill = p.fill.map(f);
+        p.ring = p.ring.map(f);
+        p.live = p.live.map(f);
+        if let Some(i) = &mut p.inset {
+            i.color = f(i.color);
+        }
+        if let Some((_, c)) = &mut p.glyph {
+            *c = f(*c);
+        }
+        if let Some(s) = &mut p.span {
+            s.lead = f(s.lead);
+            s.ink = f(s.ink);
+            for st in &mut s.stretches {
+                st.color = f(st.color);
+            }
+            if let Some(c) = &mut s.cap {
+                c.color = f(c.color);
+            }
+        }
+        m
+    }
+}
+
 /// How many items one row had in `[from, from + width)`, and how many failed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bin {

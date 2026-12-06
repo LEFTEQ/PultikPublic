@@ -193,15 +193,58 @@ impl Atlas {
         Self::default()
     }
 
-    /// Free `key`'s slot (an image handed over again: a live page's next frame), so its next
-    /// draw places it afresh instead of the atlas filling up and clearing every glyph. Its
-    /// texels are zeroed, pad and all, so no neighbour samples them.
+    /// Write `glyph` over `key`'s slot when the atlas holds it at that size (an image handed over
+    /// again: a stream's or a live page's next frame): every quad built from the slot draws the
+    /// new texels, and no list is built again. `false` when it holds no such slot.
+    pub fn replace(&mut self, key: impl Into<AtlasKey>, glyph: &RasterGlyph) -> bool {
+        let Some(Some(e)) = self.entries.get(&key.into()).copied() else {
+            return false;
+        };
+        let kind = if glyph.color {
+            PageKind::Color
+        } else {
+            PageKind::Alpha
+        };
+        let pages = match kind {
+            PageKind::Alpha => &mut self.alpha,
+            PageKind::Color => &mut self.color,
+        };
+        let Some(page) = pages.get_mut(usize::from(e.page)) else {
+            return false;
+        };
+        let bpp = page.bytes_per_pixel();
+        let row = glyph.width as usize * bpp;
+        if e.kind != kind
+            || (u32::from(e.w), u32::from(e.h)) != (glyph.width, glyph.height)
+            || glyph.data.len() != row * glyph.height as usize
+        {
+            return false;
+        }
+        for r in 0..glyph.height as usize {
+            let dst = ((usize::from(e.y) + r) * PAGE_SIZE as usize + usize::from(e.x)) * bpp;
+            page.data[dst..dst + row].copy_from_slice(&glyph.data[r * row..(r + 1) * row]);
+        }
+        let d = Dirty {
+            x: e.x.into(),
+            y: e.y.into(),
+            w: glyph.width,
+            h: glyph.height,
+        };
+        page.dirty = Some(page.dirty.map_or(d, |old| old.union(d)));
+        true
+    }
+
+    /// Free `key`'s slot (an image handed over again at another size), so its next draw places
+    /// it afresh instead of the atlas filling up and clearing every glyph. Its texels are
+    /// zeroed, pad and all, so no neighbour samples them, and the generation moves: a list
+    /// built before still points at the freed slot.
     pub fn forget(&mut self, key: impl Into<AtlasKey>) {
         let key = key.into();
         self.entries.remove(&key);
         let Some((kind, index, id)) = self.images.remove(&key) else {
             return;
         };
+        self.generation += 1;
         let pages = match kind {
             PageKind::Alpha => &mut self.alpha,
             PageKind::Color => &mut self.color,
@@ -232,9 +275,17 @@ impl Atlas {
         }
     }
 
-    /// Bumped whenever the atlas is cleared: entries resolved before are invalid.
+    /// Bumped whenever the atlas is cleared, an image's slot is freed ([`Self::forget`]) or a
+    /// list is known to have drawn without a slot it can have now ([`Self::invalidate`]):
+    /// entries resolved before are invalid, and every list built from them is built again.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Move the generation with nothing freed: a list drew an image that had no slot as the
+    /// placeholder tile and the image is here now, so every list is built again.
+    pub fn invalidate(&mut self) {
+        self.generation += 1;
     }
 
     pub fn get(&self, key: impl Into<AtlasKey>) -> Option<Option<AtlasEntry>> {

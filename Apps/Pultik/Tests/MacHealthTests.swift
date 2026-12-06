@@ -73,6 +73,21 @@ final class MacHealthTests: XCTestCase {
         XCTAssertNotNil(MacHealthStatus.make(health, now: Self.generatedAt.addingTimeInterval(170)).chip)
     }
 
+    /// Estate's local destinations don't depend on live metrics from Toolkit.
+    @MainActor
+    func testLocalShortcutsStillHaveAMachineRowWithoutCurrentHealth() throws {
+        let stale = MacHealthStatus.make(try golden(), now: Self.generatedAt.addingTimeInterval(181))
+        for health in [MacHealthStatus.hidden, stale] {
+            let lines = MachineLine.lines(servers: [], firing: [], mac: health, fans: nil,
+                                          guests: true, includeUnavailableMac: true)
+            let local = try XCTUnwrap(lines.first)
+            XCTAssertEqual(local.id, PaletteMode.thisMac, "The parent row for Fans & sensors must also exist")
+            XCTAssertNil(local.cpu)
+            XCTAssertNil(local.ram)
+            XCTAssertNil(local.note, "Don't surface stale findings")
+        }
+    }
+
     /// The chip shows toolkit's headline verbatim, only when it says something.
     func testChipNeedsHeadlineText() throws {
         let chip = try XCTUnwrap(MacHealthStatus.make(try golden(), now: Self.generatedAt).chip)

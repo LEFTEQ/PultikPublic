@@ -62,10 +62,11 @@ pub enum Language {
     Rust,
     Bash,
     Php,
+    Swift,
 }
 
 impl Language {
-    pub const ALL: [Language; 11] = [
+    pub const ALL: [Language; 12] = [
         Language::Go,
         Language::TypeScript,
         Language::Tsx,
@@ -77,6 +78,7 @@ impl Language {
         Language::Rust,
         Language::Bash,
         Language::Php,
+        Language::Swift,
     ];
 
     /// By the file's extension (or name); `None` is plain text.
@@ -99,6 +101,7 @@ impl Language {
             "rs" => Language::Rust,
             "sh" | "bash" | "zsh" => Language::Bash,
             "php" => Language::Php,
+            "swift" => Language::Swift,
             _ if [".bashrc", ".zshrc", ".profile", "dockerfile.sh"].contains(&name.as_str()) => {
                 Language::Bash
             }
@@ -120,6 +123,7 @@ impl Language {
             Language::Rust => "rust",
             Language::Bash => "bash",
             Language::Php => "php",
+            Language::Swift => "swift",
         }
     }
 
@@ -134,6 +138,7 @@ impl Language {
                 | Language::JavaScript
                 | Language::Rust
                 | Language::Php
+                | Language::Swift
         )
     }
 
@@ -150,6 +155,7 @@ impl Language {
             Language::Rust => Grammar::Rust,
             Language::Bash => Grammar::Bash,
             Language::Php => Grammar::Php,
+            Language::Swift => Grammar::Swift,
         }
     }
 }
@@ -169,9 +175,10 @@ enum Grammar {
     Rust,
     Bash,
     Php,
+    Swift,
 }
 
-const GRAMMARS: usize = 12;
+const GRAMMARS: usize = 13;
 
 macro_rules! queries {
     ($dir:literal, $kind:literal) => {
@@ -204,6 +211,7 @@ impl Grammar {
             Grammar::Rust => "rust",
             Grammar::Bash => "bash",
             Grammar::Php => "php",
+            Grammar::Swift => "swift",
         }
     }
 
@@ -221,6 +229,7 @@ impl Grammar {
             Grammar::Rust => tree_sitter_rust::LANGUAGE.into(),
             Grammar::Bash => tree_sitter_bash::LANGUAGE.into(),
             Grammar::Php => tree_sitter_php::LANGUAGE_PHP.into(),
+            Grammar::Swift => tree_sitter_swift::LANGUAGE.into(),
         }
     }
 
@@ -238,6 +247,7 @@ impl Grammar {
             Grammar::Rust => queries!("rust", "highlights"),
             Grammar::Bash => queries!("bash", "highlights"),
             Grammar::Php => queries!("php", "highlights"),
+            Grammar::Swift => queries!("swift", "highlights"),
         }
     }
 
@@ -249,6 +259,7 @@ impl Grammar {
             Grammar::JavaScript => queries!("javascript", "tags"),
             Grammar::Rust => queries!("rust", "tags"),
             Grammar::Php => queries!("php", "tags"),
+            Grammar::Swift => queries!("swift", "tags"),
             _ => return None,
         })
     }

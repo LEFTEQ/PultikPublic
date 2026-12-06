@@ -104,4 +104,121 @@ final class LinksTests: XCTestCase {
         XCTAssertNil(MergeLink(url("agentshell://merge/acme/web"), scheme: "agentshell"))
         XCTAssertNil(MergeLink(url("agentshell://session/acme/web/42"), scheme: "agentshell"))
     }
+
+    // MARK: - <scheme>://pair/
+
+    /// A pair link carries the door's address alone and round-trips, a port included.
+    func testPairLinkRoundTripsADoorAndItsPort() throws {
+        let plain = try XCTUnwrap(PairLink(scheme: "AgentShell", door: "Door-A.example"))
+        XCTAssertEqual(plain.url.absoluteString, "agentshell://pair/door-a.example")
+        XCTAssertEqual(plain.address, "wss://door-a.example")
+        XCTAssertEqual(PairLink(plain.url, scheme: "agentshell"), plain)
+        let ported = try XCTUnwrap(PairLink(scheme: "agentshell", door: "door_b.example", port: 8443))
+        XCTAssertEqual(ported.url.absoluteString, "agentshell://pair/door_b.example:8443")
+        XCTAssertEqual(ported.address, "wss://door_b.example:8443")
+        XCTAssertEqual(PairLink(ported.url, scheme: "agentshell"), ported)
+        XCTAssertEqual(PairLink(text: "  agentshell://pair/door-a.example\n", scheme: "agentshell"), plain)
+    }
+
+    /// Anything but exactly one DNS name and an optional port is no pair link: a scanned code
+    /// or a pasted text can be anything.
+    func testPairLinkParsesOnlyItsOwnShape() {
+        for raw in ["other://pair/door.example", "agentshell://pair", "agentshell://pair/",
+                    "agentshell://pair/door.example/x", "agentshell://pair/door.example/",
+                    "agentshell://pair/door.example?x=1", "agentshell://pair/door.example#x",
+                    "agentshell://me@pair/door.example", "agentshell://pair:1/door.example",
+                    "agentshell://pair/192.0.2.1", "agentshell://pair/%5B::1%5D", "agentshell://pair/[::1]",
+                    "agentshell://pair/door.example:0", "agentshell://pair/door.example:65536",
+                    "agentshell://pair/door.example:08443", "agentshell://pair/door.example:",
+                    "agentshell://pair/door.example:+1", "agentshell://pair/do%6Fr.example",
+                    "agentshell://pair/-door.example", "agentshell://pair/door..example",
+                    "agentshell://pair/door.example.", "agentshell://session/door.example",
+                    "agentshell://pair/0x7f000001", "agentshell://pair/0x7f.0x0.0x0.0x1",
+                    "agentshell://pair/door.0example",
+                    "wss://door.example"] {
+            XCTAssertNil(PairLink(text: raw, scheme: "agentshell"), raw)
+        }
+        XCTAssertEqual(PairLink(text: "AGENTSHELL://PAIR/door.example:65535", scheme: "agentshell")?.port, 65535)
+    }
+
+    /// A builder never makes a link the parser would refuse.
+    func testPairLinkRefusesWhatItCouldNotCarry() {
+        XCTAssertNil(PairLink(scheme: "agent shell", door: "door.example"))
+        XCTAssertNil(PairLink(scheme: "agentshell", door: ""))
+        XCTAssertNil(PairLink(scheme: "agentshell", door: "door.example", port: 0))
+        XCTAssertNil(PairLink(scheme: "agentshell", door: "door.example", port: 65536))
+        XCTAssertNil(PairLink(scheme: "agentshell", door: "198.51.100.2"))
+        XCTAssertNil(PairLink(scheme: "agentshell", door: String(repeating: "a", count: 64) + ".example"))
+        XCTAssertNotNil(PairLink(scheme: "agentshell", door: String(repeating: "a", count: 63) + ".example"))
+    }
+
+    // MARK: - GitHub's device page (a door's verification_uri)
+
+    private func refusal(_ raw: String) -> GitHubDevicePage.Refusal? {
+        if case let .failure(reason) = GitHubDevicePage.check(raw) { reason } else { nil }
+    }
+
+    /// Only GitHub's device page opens, and what opens is the page itself.
+    func testGitHubDevicePageOpensOnlyTheExactPage() throws {
+        XCTAssertEqual(try GitHubDevicePage.check("https://github.com/login/device").get().absoluteString, GitHubDevicePage.address)
+        XCTAssertEqual(try GitHubDevicePage.check("HTTPS://GitHub.COM/login/device").get().absoluteString, GitHubDevicePage.address)
+    }
+
+    /// Look-alike hosts, userinfo, ports, IDN, percent-encoding and anything more than the page
+    /// are refused, each with its reason.
+    func testGitHubDevicePageRefusesHostileAddressesWithTheirReason() {
+        let cases: [(String, GitHubDevicePage.Refusal)] = [
+            ("", .notAURL),
+            ("github.com/login/device", .notAURL),
+            ("1https://github.com/login/device", .notAURL),
+            ("http://github.com/login/device", .notHTTPS),
+            ("javascript:alert(1)", .notHTTPS),
+            ("file:///login/device", .notHTTPS),
+            ("https:github.com/login/device", .notGitHub),
+            ("https:/github.com/login/device", .notGitHub),
+            // Look-alike hosts.
+            ("https://github.com.evil.example/login/device", .notGitHub),
+            ("https://evil.example/github.com/login/device", .notGitHub),
+            ("https://evil.example#@github.com/login/device", .notGitHub),
+            ("https://evil.example?@github.com/login/device", .notGitHub),
+            ("https://githuh.com/login/device", .notGitHub),
+            ("https://www.github.com/login/device", .notGitHub),
+            ("https://github.com./login/device", .notGitHub),
+            ("https:///login/device", .notGitHub),
+            // Userinfo.
+            ("https://github.com@evil.example.com/login/device", .userinfo),
+            ("https://user:pass@github.com/login/device", .userinfo),
+            ("https://@github.com/login/device", .userinfo),
+            ("https://github.com\\@evil.example/login/device", .userinfo),
+            // Ports, 443 included.
+            ("https://github.com:443/login/device", .port),
+            ("https://github.com:8443/login/device", .port),
+            ("https://github.com:/login/device", .port),
+            // IDN and punycode.
+            ("https://g\u{0456}thub.com/login/device", .unsafeCharacters),
+            ("https://github\u{FF0E}com/login/device", .unsafeCharacters),
+            ("https://github.com\u{2215}login/device", .unsafeCharacters),
+            ("https://xn--gthub-cta.com/login/device", .notGitHub),
+            // Percent-encoding.
+            ("https://github%2Ecom/login/device", .notGitHub),
+            ("https://%67ithub.com/login/device", .notGitHub),
+            ("https://github.com%40evil.example/login/device", .notGitHub),
+            ("https://github.com/login%2Fdevice", .notDevicePage),
+            ("https://github.com/%6Cogin/device", .notDevicePage),
+            // Around it, and more than the page.
+            (" https://github.com/login/device", .unsafeCharacters),
+            ("https://github.com/login/device\n", .unsafeCharacters),
+            ("https://github.com/login/device\u{0}", .unsafeCharacters),
+            ("https://github.com/login/device?next=https://evil.example", .notDevicePage),
+            ("https://github.com/login/device#x", .notDevicePage),
+            ("https://github.com/login/device/", .notDevicePage),
+            ("https://github.com/login/device/../../evil", .notDevicePage),
+            ("https://github.com/login/DEVICE", .notDevicePage),
+            ("https://github.com", .notDevicePage),
+            ("https://github.com/", .notDevicePage),
+        ]
+        for (raw, reason) in cases {
+            XCTAssertEqual(refusal(raw), reason, raw.debugDescription)
+        }
+    }
 }

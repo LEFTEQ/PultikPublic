@@ -20,6 +20,7 @@ pub const CODE_CORE_LANGUAGE_MARKDOWN: u32 = 7;
 pub const CODE_CORE_LANGUAGE_RUST: u32 = 8;
 pub const CODE_CORE_LANGUAGE_BASH: u32 = 9;
 pub const CODE_CORE_LANGUAGE_PHP: u32 = 10;
+pub const CODE_CORE_LANGUAGE_SWIFT: u32 = 11;
 
 /// A tag defines its name.
 pub const CODE_CORE_TAG_DEFINITION: u8 = 0;

@@ -33,6 +33,7 @@ pub mod diff_view;
 pub mod editor_view;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod merge_view;
+pub mod range;
 pub mod sprite;
 pub mod term;
 
@@ -45,6 +46,7 @@ mod platform;
 #[cfg(target_arch = "wasm32")]
 #[path = "browser.rs"]
 mod platform;
+mod runs;
 
 pub use atlas::{
     Atlas, AtlasEntry, AtlasKey, Dirty, GlyphKey, MAX_ALPHA_PAGES, MAX_COLOR_PAGES, PAGE_SIZE,
@@ -57,6 +59,7 @@ pub use term::{CellGlyph, CellLayout, ShapedRow, TermMetrics};
 use canvas_draw::cells::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// The terminal font size when `[terminal] font_size` is not set (points at zoom 1).
 pub const DEFAULT_TERM_SIZE: f32 = 13.0;
@@ -166,6 +169,22 @@ pub fn nearest(carets: &[f32], x: f32) -> usize {
         .map_or(0, |(i, _)| i)
 }
 
+/// The char count of the longest prefix of whole grapheme clusters of `text` whose caret
+/// (`carets`, one per char boundary) is at most `room`: a combining mark, a ZWJ sequence or a
+/// flag is never split, whatever caret a platform gives inside one. Carets of right-to-left text
+/// do not climb, so every cluster end is looked at, not a binary search.
+fn cluster_cut(text: &str, carets: &[f32], room: f32) -> usize {
+    let mut cut = 0;
+    let mut chars = 0;
+    for g in text.graphemes(true) {
+        chars += g.chars().count();
+        if carets.get(chars).is_some_and(|x| *x <= room) {
+            cut = chars;
+        }
+    }
+    cut
+}
+
 /// Hashable font identity: (mono, weight, size in 1/64 pt, italic).
 type FontKey = (bool, Weight, u32, bool);
 
@@ -208,6 +227,11 @@ pub struct TextSystem {
     raster_generation: u64,
     /// Images handed over by [`TextSystem::set_image`], by id.
     images: HashMap<u64, Arc<RasterGlyph>>,
+    /// The image ids a list drew as the placeholder tile (asked for with no slot to give), at
+    /// most [`IMAGES_MAX`], and the atlas generation they were asked in: handing one over moves
+    /// the generation, so the list that drew the tile is built again.
+    tiles: Vec<u64>,
+    tiles_generation: u64,
     /// The bundled faces UI text is set in instead of the platform's ([`TextSystem::set_bundled`]).
     #[cfg(not(target_arch = "wasm32"))]
     bundled: Option<bundled::Bundled>,
@@ -233,6 +257,8 @@ impl TextSystem {
             raster_sizes: Vec::new(),
             raster_generation: 0,
             images: HashMap::new(),
+            tiles: Vec::new(),
+            tiles_generation: 0,
             #[cfg(not(target_arch = "wasm32"))]
             bundled: None,
         }
@@ -403,6 +429,17 @@ impl TextSystem {
         }
         if self.shapes.values().map(HashMap::len).sum::<usize>() >= SHAPE_CACHE_MAX {
             self.shapes.clear();
+            // A browser keys each shaped run's glyph by the string's id in a registry that
+            // otherwise only grows: it starts over with the cache, and everything those ids keyed
+            // goes with it (the atlas's generation moves, so a frame holding older glyphs builds
+            // again, as after `set_ui_family`).
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.platform.forget_runs();
+                self.rows.clear();
+                self.code_rows.clear();
+                self.atlas.clear();
+            }
         }
         let shaped = Arc::new(self.shape_line(text, spec));
         self.shapes
@@ -428,7 +465,7 @@ impl TextSystem {
         self.platform.rasterize(key)
     }
 
-    /// `text` shaped to fit `max_width`, cut at a char boundary and ended with an ellipsis
+    /// `text` shaped to fit `max_width`, cut between grapheme clusters and ended with an ellipsis
     /// when it does not fit.
     pub fn shape_truncated(
         &mut self,
@@ -453,16 +490,7 @@ impl TextSystem {
         }
         let ell = self.shape(ELLIPSIS, spec).width;
         let room = (max_width - ell).max(0.0);
-        // Largest char prefix whose caret fits; carets of RTL text are not monotonic, so
-        // scan rather than binary-search.
-        let cut = full
-            .carets
-            .iter()
-            .enumerate()
-            .filter(|(_, x)| **x <= room)
-            .map(|(i, _)| i)
-            .max()
-            .unwrap_or(0);
+        let cut = cluster_cut(text, &full.carets, room);
         let mut s: String = text.chars().take(cut).collect();
         s.truncate(s.trim_end().len());
         s.push_str(ELLIPSIS);
@@ -506,44 +534,78 @@ impl TextSystem {
             AtlasKey::Sprite(s) => sprite::rasterize(*s).unwrap_or_else(RasterGlyph::empty),
             AtlasKey::Image(id) => match self.images.get(id) {
                 Some(image) => RasterGlyph::clone(image),
-                None => return None,
+                None => {
+                    self.tiled(*id);
+                    return None;
+                }
             },
         };
-        if evict {
+        let placed = if evict {
             self.atlas.insert(key, &raster)
         } else {
             self.atlas.insert_without_eviction(key, &raster)
+        };
+        // A full atlas left the image out (one it can never take is remembered there instead).
+        if placed.is_none()
+            && let AtlasKey::Image(id) = key
+            && self.atlas.get(key).is_none()
+        {
+            self.tiled(id);
+        }
+        placed
+    }
+
+    /// A list asked for image `id` and got no slot, so it drew the placeholder tile.
+    fn tiled(&mut self, id: u64) {
+        if self.tiles_generation != self.atlas.generation() {
+            // Every list is built again since: what they drew before is no longer on screen.
+            self.tiles.clear();
+            self.tiles_generation = self.atlas.generation();
+        }
+        if self.tiles.len() < IMAGES_MAX && !self.tiles.contains(&id) {
+            self.tiles.push(id);
         }
     }
 
     /// Hand the renderer an image (premultiplied RGBA, `width * height * 4` bytes, at most
-    /// a page) to draw as `canvas_draw::ImageId(id)`; it enters the atlas when first drawn
-    /// and again after the atlas is cleared. Handing an id over again replaces its image and
-    /// frees its old slot (a live page's next frame), so a live image never fills the atlas.
+    /// a page) to draw as `canvas_draw::ImageId(id)`; it enters the atlas when a list next draws
+    /// it, and again after the atlas is cleared while its pixels are still kept here. A list
+    /// built while it had no slot (never handed over, its pixels dropped, or a full atlas that
+    /// list could not clear) drew the placeholder tile: handing it over moves the atlas
+    /// generation, so that list is built again (for the first [`IMAGES_MAX`] such ids of a
+    /// generation; past that a tile stays until its list is built again). Handing an id over
+    /// again replaces its image (a stream's or a live page's next frame), so a live image never
+    /// fills the atlas: at the same size its texels are rewritten where they are, so a list kept
+    /// since an earlier frame draws the new one; at another size its slot is freed and the atlas
+    /// generation moves, so every kept list is built again. A replaced image is never sampled
+    /// from a freed slot.
     pub fn set_image(&mut self, id: u64, width: u32, height: u32, rgba: Vec<u8>) {
         let fits = width > 0 && height > 0 && width <= PAGE_SIZE && height <= PAGE_SIZE;
         if !fits || rgba.len() != (width * height * 4) as usize {
             tracing::warn!(id, width, height, bytes = rgba.len(), "image not taken");
             return;
         }
-        if self.images.contains_key(&id) {
+        let image = RasterGlyph {
+            width,
+            height,
+            left: 0,
+            top: 0,
+            color: true,
+            data: rgba,
+        };
+        // Whatever the atlas holds for the id, whether or not its pixels are still kept here.
+        if !self.atlas.replace(AtlasKey::Image(id), &image) {
             self.atlas.forget(AtlasKey::Image(id));
         }
         if self.images.len() >= IMAGES_MAX {
             // Whoever draws one again hands it over again (`has_image`).
             self.images.clear();
         }
-        self.images.insert(
-            id,
-            Arc::new(RasterGlyph {
-                width,
-                height,
-                left: 0,
-                top: 0,
-                color: true,
-                data: rgba,
-            }),
-        );
+        self.images.insert(id, Arc::new(image));
+        if self.tiles_generation == self.atlas.generation() && self.tiles.contains(&id) {
+            self.atlas.invalidate();
+            self.tiles.clear();
+        }
     }
 
     /// Whether [`set_image`](Self::set_image) was given `id`.
@@ -580,6 +642,88 @@ mod tests {
             generation,
             "no frame cleared the atlas"
         );
+    }
+
+    #[test]
+    fn an_image_replaced_under_its_id_is_never_left_in_a_freed_slot() {
+        let texel = |ts: &TextSystem, e: AtlasEntry| {
+            let page = ts.atlas().page(e.kind, e.page).unwrap();
+            page.data[(usize::from(e.y) * PAGE_SIZE as usize + usize::from(e.x)) * 4]
+        };
+        let mut ts = TextSystem::new();
+        ts.set_image(9, 8, 4, vec![10; 8 * 4 * 4]);
+        let first = ts.entry(AtlasKey::Image(9), true).expect("placed");
+        let generation = ts.atlas().generation();
+        ts.atlas_mut().take_uploads();
+        // A stream's next frames at the same size: a quad built from `first` and never built
+        // again samples each new frame where it is, and each rewrite is uploaded, the slot's
+        // own rect, once. A rewrite left out of the uploads is a picture stuck on its first
+        // frame on a GPU.
+        for shade in [15, 18, 20] {
+            ts.set_image(9, 8, 4, vec![shade; 8 * 4 * 4]);
+            assert_eq!(texel(&ts, first), shade, "the next frame's texels");
+            assert_eq!(
+                ts.atlas_mut().take_uploads(),
+                [Upload {
+                    kind: PageKind::Color,
+                    page: first.page,
+                    rect: Dirty {
+                        x: first.x.into(),
+                        y: first.y.into(),
+                        w: 8,
+                        h: 4,
+                    },
+                }],
+                "the rewritten slot is uploaded"
+            );
+        }
+        assert_eq!(
+            ts.atlas().generation(),
+            generation,
+            "no list is built again"
+        );
+        // Another size frees the slot, and the generation says every kept list builds again.
+        ts.set_image(9, 6, 4, vec![30; 6 * 4 * 4]);
+        assert_ne!(ts.atlas().generation(), generation);
+        let third = ts.entry(AtlasKey::Image(9), true).expect("placed");
+        assert_eq!((third.w, third.h, texel(&ts, third)), (6, 4, 30));
+    }
+
+    /// A list that asked for an image with no slot to give drew the placeholder tile: when the
+    /// image is handed over, the generation says that list is built again.
+    #[test]
+    fn an_image_handed_over_after_a_list_drew_its_placeholder_has_that_list_built_again() {
+        let mut ts = TextSystem::new();
+        // Never handed over: the tile.
+        assert_eq!(ts.entry(AtlasKey::Image(9), false), None);
+        let generation = ts.atlas().generation();
+        // An id no list asked for moves nothing.
+        ts.set_image(11, 8, 4, vec![10; 8 * 4 * 4]);
+        assert_eq!(ts.atlas().generation(), generation);
+        ts.set_image(9, 8, 4, vec![10; 8 * 4 * 4]);
+        let arrived = ts.atlas().generation();
+        assert_ne!(arrived, generation, "the list that drew the tile");
+        assert!(ts.entry(AtlasKey::Image(9), false).is_some(), "placed");
+        // Placed, its next frame moves nothing: no list is built again per frame.
+        ts.set_image(9, 8, 4, vec![20; 8 * 4 * 4]);
+        assert_eq!(ts.atlas().generation(), arrived);
+        // A full atlas the asking list may not clear: the tile again, then its next frame.
+        let mut ts = TextSystem::new();
+        let side = PAGE_SIZE - 24;
+        let big = || vec![40; (side * side * 4) as usize];
+        for id in 1..=MAX_COLOR_PAGES as u64 + 1 {
+            ts.set_image(id, side, side, big());
+        }
+        for id in 1..=MAX_COLOR_PAGES as u64 {
+            assert!(ts.entry(AtlasKey::Image(id), true).is_some());
+        }
+        let last = MAX_COLOR_PAGES as u64 + 1;
+        let full = ts.atlas().generation();
+        assert_eq!(ts.entry(AtlasKey::Image(last), false), None, "no room");
+        assert_eq!(ts.atlas().generation(), full, "asking moves nothing");
+        ts.set_image(last, side, side, big());
+        assert_ne!(ts.atlas().generation(), full, "its list is built again");
+        assert!(ts.entry(AtlasKey::Image(last), true).is_some(), "placed");
     }
 
     #[test]
@@ -633,6 +777,48 @@ mod tests {
         assert_eq!(line, ts.shape(&text, spec));
         let (text, _) = ts.fit("short", spec, 80.0);
         assert!(matches!(text, std::borrow::Cow::Borrowed("short")));
+    }
+
+    #[test]
+    fn the_cut_never_lands_inside_a_cluster_whatever_caret_the_platform_gives_there() {
+        // A caret inside each cluster that fits where the cluster's end does not: the caret a
+        // per-char platform (the fallback, a browser's prefix measure) gives after a base letter
+        // or half a ZWJ sequence. A cut by caret alone would keep the base and drop its mark.
+        let cases: [(&str, &[f32], f32, usize); 4] = [
+            ("ae\u{301}b", &[0.0, 5.0, 10.0, 12.0, 17.0], 11.0, 1),
+            (
+                "a👩\u{200d}💻b",
+                &[0.0, 5.0, 12.0, 12.0, 20.0, 25.0],
+                15.0,
+                1,
+            ),
+            ("a🇨🇿b", &[0.0, 5.0, 9.0, 14.0, 19.0], 10.0, 1),
+            ("ae\u{301}b", &[0.0, 5.0, 10.0, 12.0, 17.0], 12.0, 3),
+        ];
+        for (text, carets, room, want) in cases {
+            assert_eq!(cluster_cut(text, carets, room), want, "{text:?} in {room}");
+        }
+        assert_eq!(cluster_cut("", &[0.0], 0.0), 0);
+    }
+
+    #[test]
+    fn a_fit_never_cuts_inside_a_grapheme_cluster() {
+        let mut ts = TextSystem::new();
+        let spec = FontSpec::ui(13.0);
+        // Combining accents, a ZWJ sequence and a flag: clusters of several chars each.
+        let long = "Cafe\u{301} re\u{301}sume\u{301} 👩\u{200d}💻👩\u{200d}💻 🇨🇿🇨🇿 nai\u{308}ve";
+        let ends: Vec<usize> = long
+            .grapheme_indices(true)
+            .map(|(i, g)| i + g.len())
+            .collect();
+        for w in (8..240).step_by(3) {
+            let (text, _) = ts.fit(long, spec, w as f32);
+            let kept = text.trim_end_matches(ELLIPSIS);
+            assert!(
+                kept.is_empty() || ends.contains(&kept.len()),
+                "at {w} pt the fit kept {kept:?}, inside a cluster"
+            );
+        }
     }
 
     #[cfg(target_vendor = "apple")]

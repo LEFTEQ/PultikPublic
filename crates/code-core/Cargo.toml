@@ -25,6 +25,7 @@ tree-sitter-md.workspace = true
 tree-sitter-rust.workspace = true
 tree-sitter-bash.workspace = true
 tree-sitter-php.workspace = true
+tree-sitter-swift.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

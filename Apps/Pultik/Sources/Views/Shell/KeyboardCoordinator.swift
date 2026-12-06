@@ -41,7 +41,7 @@ struct KeyContext {
     /// The selected object's detail is drawn.
     var detailOpen = false
     var pathCard = false
-    /// Slash verbs or the mode picker are listed: ⇥ completes the first.
+    /// Slash verbs or the mode picker are listed: ⇥ accepts the highlighted result, or the first.
     var completion = false
     /// `.notes` with text: ⌘↵ saves it even when it matches a note.
     var notesDraft = false
@@ -307,13 +307,14 @@ enum KeyboardCoordinator {
                 return .view(stroke.shift ? -1 : 1)
             }
             if context.pathCard, context.selection == nil { return .cyclePathVerb(stroke.shift ? -1 : 1) }
+            if context.completion { return index.map { .activate(context.items[$0]) } ?? .complete }
             if let id = context.selection {
                 // A module's other rows have nothing to triage, and ⇥ must not
                 // move focus out of the field.
                 let triageable = context.module.map(triages) ?? true
                 return triageable ? .triage(id) : .ignore
             }
-            return context.completion ? .complete : nil
+            return nil
         case .enter:
             // ↵ belongs to a note edit (and ⌘↵ to its Save).
             if context.noteEditing { return nil }

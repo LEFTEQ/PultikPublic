@@ -426,6 +426,7 @@ struct StatusPanelView: View {
         var stack: [DetailRef] = []
         /// The module's view (vt-7727 D5); nil for a module with one body.
         var view: ModuleView?
+        var filteringSensors: Bool { detailOpen && selection == PaletteMode.macFans }
     }
 
     func inputs(for module: PanelModule) -> ModuleInputs {
@@ -490,7 +491,8 @@ struct StatusPanelView: View {
                                     filter: filter, selectedID: selected, onOpen: open)
             return MachinesPage(store: store, filter: filter, selectedID: selected,
                                 firing: estateFiring, renewals: ExpiryRadarStore.shared.watched, mac: mac,
-                                view: inputs.view, onView: { router.showView($0) }, onOpen: open)
+                                view: inputs.view, filteringSensors: inputs.filteringSensors && mac.fansShown,
+                                onView: { router.showView($0) }, onOpen: open)
         }
     }
 
@@ -500,6 +502,7 @@ struct StatusPanelView: View {
         // PRs draws an object for a PR opened from a link (its selection).
         let key = "\(inputs.view?.rawValue ?? "")|\(inputs.filter)|"
             + (module == .prs ? "\(hiddenResolved.count)|\(inputs.selection ?? "")" : "")
+            + (module == .estate && inputs.filteringSensors ? "sensors" : "")
         return pageMemo.objects(module, inputs: key) { modulePage(module, inputs: inputs)?.objects ?? [] }
     }
 

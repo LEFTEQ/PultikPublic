@@ -23,15 +23,26 @@ pub struct Chrome {
     pub label_w: f32,
     pub axis: bool,
     pub future: Future,
+    /// The host draws the label column itself (DOM lane heads beside the canvas): the engine
+    /// leaves its `label_w` empty, no lane names and no zoom word in its corner.
+    pub host_labels: bool,
+    /// A bar whose start lies left of the view sets its title (or short text) at the lanes' left
+    /// edge, inside the part of the bar in view, and the title slides with a pan until the start
+    /// is in view (each pan frame emits the built scene again). Off by default: both native apps
+    /// draw a title at its bar's start.
+    pub pinned_titles: bool,
 }
 
 impl Default for Chrome {
-    /// Both native apps': a 168 pt label column, the axis strip, a plain future.
+    /// Both native apps': a 168 pt label column the engine paints, the axis strip, a plain
+    /// future.
     fn default() -> Self {
         Chrome {
             label_w: crate::timeline::LABEL_W,
             axis: true,
             future: Future::Plain,
+            host_labels: false,
+            pinned_titles: false,
         }
     }
 }

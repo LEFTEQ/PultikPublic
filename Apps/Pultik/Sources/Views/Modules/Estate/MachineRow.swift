@@ -20,20 +20,22 @@ struct MachineLine: Identifiable, Equatable {
     /// when `guests`; without them a host counts its guests' alerts too.
     /// Never a figure summed across hosts (2026-10-14).
     @MainActor
-    static func lines(servers: [ServerMetrics], firing: [FiringAlert], mac: MacHealthStatus, fans: FanStore,
-                      guests: Bool) -> [MachineLine]
+    static func lines(servers: [ServerMetrics], firing: [FiringAlert], mac: MacHealthStatus, fans: FanStore?,
+                      guests: Bool, includeUnavailableMac: Bool = false) -> [MachineLine]
     {
         var lines: [MachineLine] = []
         if let report = mac.fresh {
             let machine = report.machine
-            let disk = fans.diskTotalBytes.flatMap { total in
-                fans.diskFreeBytes.map { 1 - Double($0) / Double(max(total, 1)) }
+            let disk = fans?.diskTotalBytes.flatMap { total in
+                fans?.diskFreeBytes.map { 1 - Double($0) / Double(max(total, 1)) }
             }
             let orphans = report.headline.orphans
             lines.append(MachineLine(id: PaletteMode.thisMac, name: "This Mac", meta: "\(machine.cores) cores",
                                      cpu: machine.cpuPct / 100,
                                      ram: machine.memTotalGb > 0 ? machine.memUsedGb / machine.memTotalGb : nil,
                                      disk: disk, note: orphans > 0 ? "\(orphans) orph." : nil))
+        } else if includeUnavailableMac {
+            lines.append(MachineLine(id: PaletteMode.thisMac, name: "This Mac", meta: "No current health report"))
         }
         func line(_ server: ServerMetrics, counting ids: Set<String>) -> MachineLine {
             let alerts = firing.filter { $0.serverID(among: servers).map(ids.contains) ?? false }
@@ -75,6 +77,7 @@ struct MachineRow: View {
     static let height: CGFloat = 28
 
     private var tone: Color {
+        if line.id == PaletteMode.thisMac, line.cpu == nil { return Theme.idle }
         if line.critical { return Theme.danger }
         if line.firing > 0 || line.note != nil { return Theme.warn }
         return Theme.ok

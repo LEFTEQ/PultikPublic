@@ -13,16 +13,30 @@ final class ModuleRouterTests: XCTestCase {
         KeyboardCoordinator.intent(for: KeyStroke(key: key, command: command), in: context)
     }
 
-    /// `.c failed` is CI scoped to `failed`; a palette page (`.n`) typed
-    /// inside a module drops the scope and stays global.
+    /// `.c failed` is CI scoped to `failed`; palette pages typed inside a
+    /// module drop the scope and stay global.
     func testDotAliasEntersModuleAndPalettePagesStayGlobal() {
         let router = ModuleRouter()
         router.type(".c failed")
         XCTAssertEqual(router.module, .ci)
         XCTAssertEqual(router.text, "failed")
-        router.type(".n groceries")
-        XCTAssertNil(router.module)
-        XCTAssertEqual(router.text, ".n groceries")
+        for (query, mode) in [(".n groceries", PaletteMode.notes), (".issues", .issues),
+                              (".prod", .prod), (".organize", .organize)] {
+            router.enter(.estate, view: .timeline)
+            router.type(query)
+            XCTAssertNil(router.module, query)
+            XCTAssertEqual(router.text, query)
+            XCTAssertEqual(PaletteMode.parse(router.text)?.mode, mode)
+        }
+    }
+
+    func testTabAcceptsHighlightedCompletionInsteadOfTriagingIt() {
+        for id in ["mode:fans", "slash:show"] {
+            let context = KeyContext(text: id.hasPrefix("mode:") ? "." : "/", items: [id], selection: id,
+                                     completion: true)
+            XCTAssertEqual(intent(.tab, context), .activate(id))
+        }
+        XCTAssertEqual(intent(.tab, KeyContext(text: ".", completion: true)), .complete)
     }
 
     /// `.e` enters Estate at once; the rest of `estate` and the space that
@@ -41,15 +55,18 @@ final class ModuleRouterTests: XCTestCase {
     /// Machines with their detail open (vt-7727 D1); Estate's own token stays `.estate`.
     func testFansAliasOpensMacFans() {
         let router = ModuleRouter()
-        router.enter(.estate)
-        router.cycleView(1)
-        router.type(".f")
-        XCTAssertEqual(router.module, .estate)
-        XCTAssertEqual(router.view, .machines)
-        XCTAssertEqual(router.selection, PaletteMode.macFans)
-        XCTAssertTrue(router.detailOpen)
-        router.leave()
+        for token in [".f", ".fan", ".fans"] {
+            router.enter(.estate, view: .timeline)
+            router.type(token)
+            XCTAssertEqual(router.module, .estate, token)
+            XCTAssertEqual(router.view, .machines, token)
+            XCTAssertEqual(router.selection, PaletteMode.macFans, token)
+            XCTAssertTrue(router.detailOpen, token)
+        }
+        router.enter(.estate, view: .timeline)
         router.type(".m")
+        XCTAssertEqual(router.view, .machines)
+        XCTAssertTrue(router.detailOpen)
         XCTAssertEqual(router.selection, PaletteMode.thisMac)
         XCTAssertEqual(PaletteMode.alias(of: .estate), .estate)
     }

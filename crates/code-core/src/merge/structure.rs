@@ -711,7 +711,7 @@ fn containers(language: Language) -> &'static [&'static str] {
             "enum_declaration_list",
         ],
         Language::Markdown => &["document", "section", "list"],
-        Language::Html | Language::Bash => &[],
+        Language::Html | Language::Bash | Language::Swift => &[],
     }
 }
 

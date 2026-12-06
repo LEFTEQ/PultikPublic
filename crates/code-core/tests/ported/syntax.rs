@@ -169,6 +169,7 @@ fn every_vendored_query_counts_its_patterns() {
             "rust" => tree_sitter_rust::LANGUAGE.into(),
             "bash" => tree_sitter_bash::LANGUAGE.into(),
             "php" => tree_sitter_php::LANGUAGE_PHP.into(),
+            "swift" => tree_sitter_swift::LANGUAGE.into(),
             other => panic!("a vendored query with no grammar here: {other}"),
         };
         for kind in ["highlights", "tags"] {
@@ -431,7 +432,7 @@ fn a_boundary_inside_a_string_heals_by_merging() {
 fn the_vendored_queries_are_the_pinned_grammars_own() {
     use tree_sitter_javascript as js;
     use tree_sitter_typescript as ts;
-    let cases: [(&str, &str, &[&str]); 17] = [
+    let cases: [(&str, &str, &[&str]); 19] = [
         ("go", "highlights", &[tree_sitter_go::HIGHLIGHTS_QUERY]),
         ("go", "tags", &[tree_sitter_go::TAGS_QUERY]),
         (
@@ -473,6 +474,12 @@ fn the_vendored_queries_are_the_pinned_grammars_own() {
         ("rust", "tags", &[tree_sitter_rust::TAGS_QUERY]),
         ("bash", "highlights", &[tree_sitter_bash::HIGHLIGHT_QUERY]),
         ("php", "highlights", &[tree_sitter_php::HIGHLIGHTS_QUERY]),
+        (
+            "swift",
+            "highlights",
+            &[tree_sitter_swift::HIGHLIGHTS_QUERY],
+        ),
+        ("swift", "tags", &[tree_sitter_swift::TAGS_QUERY]),
     ];
     let root = concat!(
         env!("CARGO_MANIFEST_DIR"),

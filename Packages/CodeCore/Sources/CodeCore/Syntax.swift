@@ -5,7 +5,7 @@ import Foundation
 /// (`Apps/Pultik/Resources/Queries/<rawValue>/`, compiled into the core). Everything else
 /// draws as plain text.
 public enum SyntaxLanguage: String, CaseIterable, Sendable {
-    case go, typescript, tsx, javascript, html, json, yaml, markdown, rust, bash, php
+    case go, typescript, tsx, javascript, html, json, yaml, markdown, rust, bash, php, swift
 
     /// By the file's extension (or name); nil = plain text.
     public init?(path: String) {
@@ -35,6 +35,7 @@ public enum SyntaxLanguage: String, CaseIterable, Sendable {
             (CODE_CORE_LANGUAGE_JAVASCRIPT, .javascript), (CODE_CORE_LANGUAGE_HTML, .html),
             (CODE_CORE_LANGUAGE_JSON, .json), (CODE_CORE_LANGUAGE_YAML, .yaml), (CODE_CORE_LANGUAGE_MARKDOWN, .markdown),
             (CODE_CORE_LANGUAGE_RUST, .rust), (CODE_CORE_LANGUAGE_BASH, .bash), (CODE_CORE_LANGUAGE_PHP, .php),
+            (CODE_CORE_LANGUAGE_SWIFT, .swift),
         ]
         guard let language = codes.first(where: { UInt32($0.0) == code })?.1 else { return nil }
         self = language
@@ -53,6 +54,7 @@ public enum SyntaxLanguage: String, CaseIterable, Sendable {
         case .rust: CODE_CORE_LANGUAGE_RUST
         case .bash: CODE_CORE_LANGUAGE_BASH
         case .php: CODE_CORE_LANGUAGE_PHP
+        case .swift: CODE_CORE_LANGUAGE_SWIFT
         }
         return UInt32(code)
     }

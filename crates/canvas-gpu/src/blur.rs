@@ -32,7 +32,7 @@ use crate::frame::{Frame, Viewport};
 use crate::{Buffers, FORMAT, Globals, Gpu, GpuError, PATH_SAMPLES, Target};
 use canvas_draw::Rect;
 use canvas_draw::layers::{LayerFrame, LayerId, Material};
-use canvas_text::TextSystem;
+use canvas_text::{AtlasKey, TextSystem};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -409,6 +409,37 @@ impl List {
 
     fn is_empty(&self) -> bool {
         self.frame.batches.is_empty()
+    }
+}
+
+impl Target {
+    /// The renderer's own word for image `id` after a layer frame: whether a list of that
+    /// frame holds a quad for it that samples the slot the atlas holds for it now. `false` is
+    /// a miss: no list drew it (or it drew as the placeholder tile), or its slot was freed
+    /// since.
+    pub fn image_placed(&self, text: &TextSystem, id: u64) -> bool {
+        let Some(slot) = text.atlas().get(AtlasKey::Image(id)).flatten() else {
+            return false;
+        };
+        let draws = |l: &List| l.frame.images.contains(&(id, slot));
+        self.glass.as_ref().is_some_and(|g| {
+            draws(&g.wallpaper)
+                || g.layers
+                    .values()
+                    .any(|st| draws(&st.under) || draws(&st.content))
+        })
+    }
+
+    /// Whether a list of the last layer frame asked for image `id` and clipped it out whole: its
+    /// clip is off the viewport or empty, so there was no picture to place and none to miss.
+    pub fn image_clipped(&self, id: u64) -> bool {
+        let clips = |l: &List| l.frame.clipped.contains(&id);
+        self.glass.as_ref().is_some_and(|g| {
+            clips(&g.wallpaper)
+                || g.layers
+                    .values()
+                    .any(|st| clips(&st.under) || clips(&st.content))
+        })
     }
 }
 
@@ -1300,4 +1331,125 @@ impl<'a> Passes<'a> {
 /// A pass's load that clears to `c`.
 fn clear_to([r, g, b, a]: [f64; 4]) -> wgpu::LoadOp<wgpu::Color> {
     wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canvas_draw::{DisplayList, Image, ImageId, Rgba};
+    use canvas_text::{PAGE_SIZE, PageKind};
+
+    const VP: Viewport = Viewport {
+        width_px: 800,
+        height_px: 600,
+        scale: 2.0,
+    };
+
+    /// A layer's kept list of one image, built once at `key`.
+    fn picture() -> DisplayList {
+        let mut dl = DisplayList::new(Rgba::BLACK);
+        dl.image(Image {
+            rect: Rect::new(0.0, 0.0, 8.0, 4.0),
+            radius: 0.0,
+            image: ImageId(7),
+        });
+        dl
+    }
+
+    /// The size in texels of what `list`'s one image quad samples, and its first texel.
+    fn sampled(list: &List, text: &TextSystem) -> ((u32, u32), [u8; 4]) {
+        let g = list.frame.glyphs[0];
+        let size = PAGE_SIZE as f32;
+        let [x0, y0, x1, y1] = g.uv.map(|v| (v * size).round() as u32);
+        let page = text
+            .atlas()
+            .page(PageKind::Color, g.page[0] as u16)
+            .unwrap();
+        let at = ((y0 * PAGE_SIZE + x0) * 4) as usize;
+        let texel = [0, 1, 2, 3].map(|i| page.data[at + i]);
+        ((x1 - x0, y1 - y0), texel)
+    }
+
+    #[test]
+    fn a_kept_list_draws_the_next_frame_of_an_image_replaced_under_its_id() {
+        let (dl, key) = (picture(), (1, Rect::ZERO));
+        let mut text = TextSystem::new();
+        let mut list = List::default();
+        text.set_image(7, 8, 4, vec![10; 8 * 4 * 4]);
+        list.build(&dl, key, &mut text, VP);
+        assert_eq!(sampled(&list, &text), ((8, 4), [10; 4]));
+        // A stream's second frame: the same id and size, and the layer's `rev` did not move.
+        text.set_image(7, 8, 4, vec![20; 8 * 4 * 4]);
+        list.build(&dl, key, &mut text, VP);
+        assert_eq!(
+            sampled(&list, &text),
+            ((8, 4), [20; 4]),
+            "the second frame, never a freed slot nor the first frame"
+        );
+    }
+
+    #[test]
+    fn a_kept_list_draws_an_image_replaced_at_another_size() {
+        let (dl, key) = (picture(), (1, Rect::ZERO));
+        let mut text = TextSystem::new();
+        let mut list = List::default();
+        text.set_image(7, 8, 4, vec![10; 8 * 4 * 4]);
+        list.build(&dl, key, &mut text, VP);
+        text.set_image(7, 6, 4, vec![30; 6 * 4 * 4]);
+        list.build(&dl, key, &mut text, VP);
+        assert_eq!(
+            sampled(&list, &text),
+            ((6, 4), [30; 4]),
+            "the new frame at its own size, never the freed slot"
+        );
+    }
+
+    #[test]
+    fn a_kept_list_that_drew_the_placeholder_draws_the_image_once_it_is_handed_over() {
+        let (dl, key) = (picture(), (1, Rect::ZERO));
+        let mut text = TextSystem::new();
+        let mut list = List::default();
+        // Built before the image is handed over: the placeholder tile, no quad of the image.
+        list.build(&dl, key, &mut text, VP);
+        assert!(list.frame.images.is_empty());
+        // It arrives, and the layer's `rev` did not move.
+        text.set_image(7, 8, 4, vec![10; 8 * 4 * 4]);
+        list.build(&dl, key, &mut text, VP);
+        assert_eq!(
+            list.frame.images.len(),
+            1,
+            "the list that drew the tile is built again"
+        );
+        assert_eq!(sampled(&list, &text), ((8, 4), [10; 4]));
+    }
+
+    #[test]
+    fn an_image_clipped_out_whole_is_said_clipped_and_one_in_view_placed() {
+        let mut text = TextSystem::new();
+        text.set_image(7, 8, 4, vec![10; 8 * 4 * 4]);
+        let mut list = List::default();
+        let mut said = |clips: &[Rect]| {
+            let mut dl = DisplayList::new(Rgba::BLACK);
+            for c in clips {
+                dl.push_clip(*c);
+            }
+            dl.ops.extend(picture().ops);
+            for _ in clips {
+                dl.pop_clip();
+            }
+            list.build(&dl, (clips.len() as u64, clips[0]), &mut text, VP);
+            (list.frame.images.len(), list.frame.clipped.clone())
+        };
+        // Some part in view: placed, and not said clipped.
+        assert_eq!(said(&[Rect::new(0.0, 0.0, 8.0, 4.0)]), (1, vec![]));
+        assert_eq!(said(&[Rect::new(-4.0, 0.0, 8.0, 4.0)]), (1, vec![]));
+        // No part in view: off the viewport, 0 pt tall, or scrolled out of its body's clip.
+        assert_eq!(said(&[Rect::new(-40.0, 0.0, 8.0, 4.0)]), (0, vec![7]));
+        assert_eq!(said(&[Rect::new(0.0, 300.0, 8.0, 4.0)]), (0, vec![7]));
+        assert_eq!(said(&[Rect::new(0.0, 0.0, 8.0, 0.0)]), (0, vec![7]));
+        assert_eq!(
+            said(&[Rect::new(0.0, 0.0, 8.0, 2.0), Rect::new(0.0, 2.0, 8.0, 4.0)]),
+            (0, vec![7])
+        );
+    }
 }

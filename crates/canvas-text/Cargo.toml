@@ -12,6 +12,8 @@ canvas-draw.workspace = true
 etagere.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+# A fit's ellipsis is cut between grapheme clusters, never inside one.
+unicode-segmentation.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Native editor adapters own the tree-sitter-backed code model. Browser hosts hand
@@ -31,7 +33,6 @@ objc2-core-foundation.workspace = true
 objc2-core-graphics.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-unicode-segmentation.workspace = true
 wasm-bindgen = "0.2.129"
 web-sys = { version = "0.3.106", features = ["Window", "Document", "Element", "HtmlCanvasElement", "CanvasRenderingContext2d", "ContextAttributes2d", "TextMetrics", "ImageData"] }
 

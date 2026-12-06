@@ -20,6 +20,7 @@ use crate::density::{Cluster, Drawn, Folded, Rail, fold_window};
 use crate::geometry::{Chrome, Future, Semantic, View, level_scale};
 use crate::layout::{GroupSpec, Layout};
 use crate::lens::{LensSpec, Palette};
+use crate::link::{LINK_GAP, LINK_HEAD, LINK_W, Link, head, route};
 use crate::mark::{Band, Bin, Line, Mark, Schedule, Shape, Span};
 use crate::time::{Clock, Ms, ticks_in};
 use crate::tracks::{self, Tracking, Tracks};
@@ -29,6 +30,7 @@ use canvas_draw::{
 };
 use canvas_text::{FontSpec, TextSystem};
 use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// The hit area reaches this far past a mark's shape.
 pub const HIT_PT: f32 = 6.0;
@@ -135,6 +137,74 @@ pub struct Scene {
     pub aggregation: f32,
     pub until: Ms,
     pub live_in_window: bool,
+    /// What moves over the scene at this emission (motion, a drag): the timeline sets it before
+    /// each [`Scene::emit`]; empty, the scene draws as built.
+    pub overlay: Overlay,
+    /// The lanes' visible left edge, world x, when the host pins titles ([`Chrome::pinned_titles`]):
+    /// a bar starting left of it sets its title from there. The timeline sets it before each
+    /// [`Scene::emit`]; `None`, a title sits at its bar's start.
+    pub title_left: Option<f32>,
+    /// The plan's dependencies between this scene's items ([`Scene::link`]).
+    pub links: Vec<SceneLink>,
+}
+
+/// A dependency between two scene items: from the blocker (`from`) to the item it blocks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SceneLink {
+    pub from: usize,
+    pub to: usize,
+    pub color: Rgba,
+}
+
+/// What a timeline draws over its scene for a moment: items away from their place (gliding,
+/// fading, the one a drag lifted shown faint), copies drawn on their own (an item leaving, a
+/// dragged item at the pointer) and the lane a drag would land in.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Overlay {
+    /// Sorted by `item`, one each (emission searches it).
+    pub moved: Vec<Moved>,
+    pub ghosts: Vec<Ghost>,
+    /// The group (a plan's lane) a drag would land in.
+    pub target: Option<usize>,
+    /// Where a drag would land, drawn dashed with its dates.
+    pub snap: Option<Snap>,
+}
+
+/// A drag's landing (vitrinka's Roadmap, VIT-3323): scene item `item` `dt` later (its end `dt1`
+/// later: an edge drag resizes it, VIT-3327) and `dy` points lower, outlined dashed, `label` (its
+/// dates there) above it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snap {
+    pub item: usize,
+    pub dt: Ms,
+    pub dt1: Ms,
+    pub dy: f32,
+    pub label: String,
+}
+
+/// Scene item `item` drawn `dt` later (its end `dt1` later: a resized bar's held drop or glide),
+/// its centre `dy` points lower, its colours at `alpha`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Moved {
+    pub item: usize,
+    pub dt: Ms,
+    pub dt1: Ms,
+    pub dy: f32,
+    pub alpha: f32,
+}
+
+/// A mark drawn on its own at an item's geometry, moved like [`Moved`]: an item a new plan left
+/// out (fading), or a dragged one (`lifted`: ringed in the accent).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ghost {
+    pub mark: Mark,
+    pub item: Item,
+    pub dt: Ms,
+    /// Its end's move (an edge drag's copy, resized); `dt` for a whole move.
+    pub dt1: Ms,
+    pub dy: f32,
+    pub alpha: f32,
+    pub lifted: bool,
 }
 
 impl Scene {
@@ -251,6 +321,9 @@ impl Scene {
             aggregation,
             until,
             live_in_window: false,
+            overlay: Overlay::default(),
+            links: Vec::new(),
+            title_left: None,
         };
         s.index(i.selected, &tails);
         s
@@ -601,14 +674,24 @@ impl Scene {
         self.emit_bands(&mut dl, palette);
         self.emit_bins(&mut dl, palette);
         self.emit_rails(&mut dl, palette, clock);
+        // Under the items: a link runs between bars, never over one.
+        self.emit_links(&mut dl);
+        // The x camera's stretch at this build: a bar's text split by ink is placed for it.
+        let sx = (view.scale / self.scale) as f32;
         for &ii in &self.paint_order {
             let it = self.items[ii];
-            self.emit_item(&mut dl, &it, palette, text);
+            if let Ok(i) = self.overlay.moved.binary_search_by_key(&ii, |m| m.item) {
+                let mv = &self.overlay.moved[i];
+                self.emit_moved(&mut dl, &it, mv, palette, text, sx);
+                continue;
+            }
+            self.emit_item(&mut dl, &it, palette, text, sx);
             if Some(ii) == self.selected {
                 self.emit_selection(&mut dl, &it, palette);
             }
         }
         dl.pop_camera();
+        self.emit_overlay(&mut dl, w, palette, text, sx);
 
         // Now and the playhead: they pan, they never scroll.
         dl.push_camera(Follow::X);
@@ -664,7 +747,7 @@ impl Scene {
             dl.pop_clip();
         }
 
-        if label_w <= 0.0 {
+        if label_w <= 0.0 || chrome.host_labels {
             return dl;
         }
         // The label column: it scrolls, it never pans.
@@ -857,7 +940,14 @@ impl Scene {
         }
     }
 
-    fn emit_item(&self, dl: &mut DisplayList, it: &Item, p: &Palette, text: &mut TextSystem) {
+    fn emit_item(
+        &self,
+        dl: &mut DisplayList,
+        it: &Item,
+        p: &Palette,
+        text: &mut TextSystem,
+        sx: f32,
+    ) {
         let k = self.layout.k;
         match it.what {
             ItemRef::Cluster(ci) => {
@@ -895,7 +985,7 @@ impl Scene {
             ItemRef::Mark(mi) => {
                 let m = &self.marks[mi];
                 match &m.paint.span {
-                    Some(span) => self.emit_span(dl, it, m, span, p, text),
+                    Some(span) => self.emit_span(dl, it, m, span, p, text, sx),
                     None => self.emit_point(dl, it, m, p),
                 }
             }
@@ -984,6 +1074,7 @@ impl Scene {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_span(
         &self,
         dl: &mut DisplayList,
@@ -992,6 +1083,7 @@ impl Scene {
         span: &Span,
         p: &Palette,
         text: &mut TextSystem,
+        sx: f32,
     ) {
         let k = self.layout.k;
         let paint = &m.paint;
@@ -1019,7 +1111,7 @@ impl Scene {
             return;
         };
         if !span.stretches.is_empty() {
-            self.emit_stretches(dl, it, m, span, x0, p, text);
+            self.emit_stretches(dl, it, m, span, x0, p, text, sx);
             return;
         }
         let end = span.end.unwrap_or(self.now);
@@ -1040,7 +1132,7 @@ impl Scene {
             ));
         }
         if thick >= LABEL_MIN_H {
-            self.fit_label(dl, text, &span.text, bar, span.ink, thick);
+            self.fit_label(dl, text, &span.text, self.title_room(bar), span.ink, thick);
         }
         if let Some(live) = paint.live {
             let d = (thick + 4.0 * k).min(12.0 * k);
@@ -1058,8 +1150,8 @@ impl Scene {
 
     /// A bar made of consecutive coloured stretches from `x0`: each stretch its colour, a gap
     /// between two a thin lead line, the bar's two ends (and a run's ends at a gap) rounded, an
-    /// end cap last; its label inside where it fits, in whichever of the palette's ink and
-    /// ground reads on the first stretch.
+    /// end cap last; its label inside where it fits, each glyph run in whichever of the palette's
+    /// ink and ground reads on what lies under it ([`Scene::fit_label_on`]).
     #[allow(clippy::too_many_arguments)]
     fn emit_stretches(
         &self,
@@ -1070,6 +1162,7 @@ impl Scene {
         x0: f32,
         p: &Palette,
         text: &mut TextSystem,
+        sx: f32,
     ) {
         let k = self.layout.k;
         let thick = it.hh * 2.0;
@@ -1096,6 +1189,8 @@ impl Scene {
             }
         };
         let mut last: Option<(Ms, f32)> = None;
+        // What lies under the label: each stretch and the cap, x0 to x1 in world points.
+        let mut under: Vec<(f32, f32, Rgba)> = Vec::with_capacity(n + 1);
         for (i, s) in span.stretches.iter().enumerate() {
             let a = self.x(s.from);
             let mut b = self.x(to(i));
@@ -1117,6 +1212,7 @@ impl Scene {
                 !joined_left,
                 !joined_right,
             );
+            under.push((a, b, s.color));
             last = Some((to(i), b));
         }
         let Some((last_t, mut end_x)) = last else {
@@ -1137,12 +1233,86 @@ impl Scene {
                 alone,
                 true,
             );
+            under.push((xc - w, xc, cap.color));
             end_x = end_x.max(xc);
         }
         if thick >= LABEL_MIN_H {
-            let ink = ink_on(span.stretches[0].color, p);
             let bar = Rect::new(x0, top, end_x - x0, thick);
-            self.fit_label(dl, text, &span.text, bar, ink, thick);
+            self.fit_label_on(
+                dl,
+                text,
+                &span.text,
+                self.title_room(bar),
+                &under,
+                p,
+                thick,
+                sx,
+            );
+        }
+    }
+
+    /// [`Scene::fit_label`] over a bar of several colours: each run of glyphs in the ink that reads
+    /// on what lies under it (`under`: world x0, x1 and colour; the ground elsewhere), a glyph
+    /// cluster by its centre. One ink is one run, as on a bar of one colour. A run's pen is
+    /// placed for the x camera's stretch `sx` at this build, where its glyphs sit: a pinch inside
+    /// the level moves the runs apart or together until the view rests ([`Timeline::refit`]).
+    ///
+    /// [`Timeline::refit`]: crate::Timeline::refit
+    #[allow(clippy::too_many_arguments)]
+    fn fit_label_on(
+        &self,
+        dl: &mut DisplayList,
+        text: &mut TextSystem,
+        labels: &[Arc<str>],
+        r: Rect,
+        under: &[(f32, f32, Rgba)],
+        p: &Palette,
+        thick: f32,
+        sx: f32,
+    ) {
+        let size = (thick - 6.0).clamp(8.0, 11.0);
+        let spec = FontSpec::ui(size);
+        let Some(label) = labels
+            .iter()
+            .rev()
+            .find(|l| text.shape(l, spec).width <= r.w - 8.0)
+        else {
+            return;
+        };
+        let pen = Point::new(r.x + 4.0, r.y + (r.h - size * 1.25) / 2.0);
+        let ground = ink_on(p.background, p);
+        let ink_at = |x: f32| {
+            // The cap is painted over the last stretch: the last region holding x.
+            under
+                .iter()
+                .rev()
+                .find(|(a, b, _)| x >= *a && x < *b)
+                .map_or(ground, |(_, _, c)| ink_on(*c, p))
+        };
+        let shaped = text.shape(label, spec);
+        let carets = &shaped.carets;
+        let sx = if sx.is_finite() && sx > 0.0 { sx } else { 1.0 };
+        let runs = ink_runs(label, carets, |c| ink_at(pen.x + c / sx));
+        for (i, &(byte, ch, ink)) in runs.iter().enumerate() {
+            let to = runs.get(i + 1).map_or(label.len(), |r| r.0);
+            let x = pen.x + carets.get(ch).copied().unwrap_or(0.0) / sx;
+            dl.text(TextRun::new(
+                label[byte..to].to_string(),
+                Point::new(x, pen.y),
+                size,
+                ink,
+            ));
+        }
+    }
+
+    /// Where a bar's title may sit: the bar, or with titles pinned and the bar starting left of
+    /// the lanes' visible edge, the part of it right of that edge.
+    fn title_room(&self, bar: Rect) -> Rect {
+        match self.title_left {
+            Some(left) if bar.x < left && bar.max_x() > left => {
+                Rect::new(left, bar.y, bar.max_x() - left, bar.h)
+            }
+            _ => bar,
         }
     }
 
@@ -1206,6 +1376,271 @@ impl Scene {
     }
 }
 
+/// The overlay ([`Overlay`]): drawn only while something moves, so a still scene emits what it
+/// always did.
+impl Scene {
+    /// Resolves the plan's links to this scene's items; a link whose end is not drawn as an item
+    /// of its own (folded into a cluster, not in the plan) is left out.
+    pub fn link(&mut self, links: &[Link]) {
+        let mut at: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for (ii, it) in self.items.iter().enumerate() {
+            if let ItemRef::Mark(mi) = it.what {
+                at.insert(&self.marks[mi].id, ii);
+            }
+        }
+        self.links = links
+            .iter()
+            .filter_map(|l| {
+                let (&from, &to) = (at.get(&*l.from)?, at.get(&*l.to)?);
+                Some(SceneLink {
+                    from,
+                    to,
+                    color: l.color,
+                })
+            })
+            .collect();
+    }
+
+    /// Item `ii`'s world box as drawn at this emission (its left and right x, centre y and half
+    /// height), moved by a glide or carried by a drag, so a link follows its ends.
+    /// `lifted` is the dragged copy, found once per emission ([`Scene::emit_links`]).
+    fn drawn_box(&self, ii: usize, lifted: Option<&Ghost>) -> (f32, f32, f32, f32) {
+        let it = self.items[ii];
+        let (mut dt, mut dt1, mut dy) = (0.0, 0.0, 0.0);
+        if let Ok(i) = self.overlay.moved.binary_search_by_key(&ii, |m| m.item) {
+            let m = &self.overlay.moved[i];
+            (dt, dt1, dy) = (m.dt, m.dt1, m.dy);
+        }
+        if let Some(g) = lifted.filter(|g| g.item == it) {
+            (dt, dt1, dy) = (g.dt, g.dt1, g.dy);
+        }
+        self.box_at(ii, dt, dt1, dy)
+    }
+
+    /// Item `ii`'s world box `dt` later (its end `dt1` later) and `dy` points lower: its left and
+    /// right x, centre y and half height.
+    fn box_at(&self, ii: usize, dt: Ms, dt1: Ms, dy: f32) -> (f32, f32, f32, f32) {
+        let it = self.items[ii];
+        let span = matches!(it.what, ItemRef::Mark(mi) if self.marks[mi].paint.span.is_some());
+        let x0 = self.x(it.t + dt);
+        let (left, right) = if span {
+            // An open bar runs to now wherever it is carried: its last stretch is drawn to now,
+            // or to its moved start when that is later.
+            let end = match it.t1 {
+                Some(t1) => self.x(t1 + dt1),
+                None => self.x(self.now.max(it.t + dt)),
+            };
+            (x0, end.max(x0 + 2.0 * it.hw))
+        } else {
+            (x0 - it.hw, x0 + it.hw)
+        };
+        (left, right, it.y + dy, it.hh)
+    }
+
+    /// The links, each routed from where its ends are drawn now (vitrinka's Roadmap arrows):
+    /// out of the blocker's end, into the blocked item's start, a head at its tip.
+    fn emit_links(&self, dl: &mut DisplayList) {
+        let k = self.layout.k;
+        let lifted = self.overlay.ghosts.iter().find(|g| g.lifted);
+        for l in &self.links {
+            let (_, end, y1, h1) = self.drawn_box(l.from, lifted);
+            let (start, _, y0, h0) = self.drawn_box(l.to, lifted);
+            let detour = if (y0 - y1).abs() < 0.5 {
+                y1 + h1 + LINK_GAP * k / 2.0
+            } else if y0 > y1 {
+                (y1 + h1 + y0 - h0) / 2.0
+            } else {
+                (y1 - h1 + y0 + h0) / 2.0
+            };
+            let tip = Point::new(start - 1.0, y0);
+            let pts = route(Point::new(end + 1.0, y1), tip, LINK_GAP * k, detour);
+            let mut line = Path::new();
+            line.move_to(pts[0]);
+            for &q in &pts[1..pts.len() - 1] {
+                line.line_to(q);
+            }
+            // The line stops at the head's base; the head fills the rest.
+            line.line_to(Point::new(tip.x - LINK_HEAD * k, tip.y));
+            dl.path(PathOp::stroke(
+                Arc::new(line),
+                Stroke::new(LINK_W * k, l.color),
+            ));
+            let [a, b, c] = head(tip, LINK_HEAD * k);
+            let mut arrow = Path::new();
+            arrow.move_to(a).line_to(b).line_to(c).close();
+            dl.path(PathOp::fill(Arc::new(arrow), l.color));
+        }
+    }
+
+    /// A mark drawn as `it` moved by `mv` (time, centre, alpha); its selection ring waits until
+    /// it lands.
+    fn emit_moved(
+        &self,
+        dl: &mut DisplayList,
+        it: &Item,
+        mv: &Moved,
+        p: &Palette,
+        text: &mut TextSystem,
+        sx: f32,
+    ) {
+        let ItemRef::Mark(mi) = it.what else {
+            return;
+        };
+        self.emit_ghost(
+            dl,
+            &self.marks[mi],
+            it,
+            (mv.dt, mv.dt1),
+            mv.dy,
+            mv.alpha,
+            p,
+            text,
+            sx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_ghost(
+        &self,
+        dl: &mut DisplayList,
+        m: &Mark,
+        it: &Item,
+        (dt, dt1): (Ms, Ms),
+        dy: f32,
+        alpha: f32,
+        p: &Palette,
+        text: &mut TextSystem,
+        sx: f32,
+    ) {
+        let alpha = alpha.clamp(0.0, 1.0);
+        if alpha <= 0.0 {
+            return;
+        }
+        let m = m.resized(dt, dt1).faded(alpha);
+        let mut it = *it;
+        it.t += dt;
+        it.t1 = it.t1.map(|t| t + dt1);
+        it.y += dy;
+        let p = if alpha < 1.0 { p.faded(alpha) } else { *p };
+        match &m.paint.span {
+            Some(span) => self.emit_span(dl, &it, &m, span, &p, text, sx),
+            None => self.emit_point(dl, &it, &m, &p),
+        }
+    }
+
+    /// The lane a drag would land in (a tint across it), then every ghost, the lifted ones ringed.
+    fn emit_overlay(
+        &self,
+        dl: &mut DisplayList,
+        w: f32,
+        p: &Palette,
+        text: &mut TextSystem,
+        sx: f32,
+    ) {
+        let o = &self.overlay;
+        if let Some(g) = o.target.and_then(|g| self.layout.groups.get(g)) {
+            dl.push_camera(Follow::Y);
+            dl.rect(
+                RoundedRect::new(
+                    Rect::new(0.0, g.top + 1.0, w, (g.h - 2.0).max(0.0)),
+                    3.0,
+                    p.accent.with_alpha(0.10),
+                )
+                .border(1.5, p.accent.with_alpha(0.7)),
+            );
+            dl.pop_camera();
+        }
+        if let Some(sn) = &o.snap {
+            // The landing, dashed, its dates above it: the day a drop lands on.
+            let (l, r, y, hh) = self.box_at(sn.item, sn.dt, sn.dt1, sn.dy);
+            let pad = 3.0 * self.layout.k;
+            let (top, bottom) = (y - hh - pad, y + hh + pad);
+            let mut outline = Path::new();
+            outline
+                .move_to(Point::new(l - pad, top))
+                .line_to(Point::new(r + pad, top))
+                .line_to(Point::new(r + pad, bottom))
+                .line_to(Point::new(l - pad, bottom))
+                .close();
+            dl.push_camera(Follow::BOTH);
+            dl.path(PathOp::stroke(
+                Arc::new(outline),
+                Stroke::new(1.0, p.accent).dash(Dash {
+                    on: 4.0,
+                    off: 3.0,
+                    phase: 0.0,
+                    speed: 0.0,
+                }),
+            ));
+            dl.text(
+                TextRun::new(
+                    sn.label.clone(),
+                    Point::new(l - pad, top - 14.0),
+                    10.5,
+                    p.accent,
+                )
+                .weight(Weight::Semibold),
+            );
+            dl.pop_camera();
+        }
+        if o.ghosts.is_empty() {
+            return;
+        }
+        dl.push_camera(Follow::BOTH);
+        for g in &o.ghosts {
+            self.emit_ghost(
+                dl,
+                &g.mark,
+                &g.item,
+                (g.dt, g.dt1),
+                g.dy,
+                g.alpha,
+                p,
+                text,
+                sx,
+            );
+            if g.lifted {
+                self.emit_lifted(dl, &g.mark.resized(g.dt, g.dt1), &g.item, g.dy, p);
+            }
+        }
+        dl.pop_camera();
+    }
+
+    /// The accent ring around a dragged copy.
+    fn emit_lifted(&self, dl: &mut DisplayList, m: &Mark, it: &Item, dy: f32, p: &Palette) {
+        let pad = 3.0;
+        let y = it.y + dy;
+        let ring = match &m.paint.span {
+            Some(_) => {
+                let x0 = self.x(m.start);
+                let x1 = self.x(m.end.unwrap_or(self.now)).max(x0 + it.hw * 2.0);
+                RoundedRect::new(
+                    Rect::new(
+                        x0 - pad,
+                        y - it.hh - pad,
+                        x1 - x0 + 2.0 * pad,
+                        2.0 * (it.hh + pad),
+                    ),
+                    4.0,
+                    Rgba::TRANSPARENT,
+                )
+            }
+            None => RoundedRect::new(
+                Rect::new(
+                    self.x(m.start) - it.hw - pad,
+                    y - it.hh - pad,
+                    2.0 * (it.hw + pad),
+                    2.0 * (it.hh + pad),
+                ),
+                it.hh + pad,
+                Rgba::TRANSPARENT,
+            )
+            .pinned(),
+        };
+        dl.rect(ring.border(1.5, p.accent));
+    }
+}
+
 /// A cluster pill's width for its count, base points.
 fn pill_width(count: u64) -> f32 {
     let digits = count.to_string().len() as f32;
@@ -1238,6 +1673,52 @@ fn segment(dl: &mut DisplayList, r: Rect, color: Rgba, radius: f32, left: bool, 
     }
 }
 
+/// `label` in runs by ink: `(first byte, first char, ink)` per run of consecutive grapheme
+/// clusters whose centre (from `carets`, one per char boundary, measured from the pen) lies on
+/// one ink (`ink_at`, given that offset). Text that is not plainly left to right (a right-to-left
+/// character, or carets that do not climb) is one run in the ink under its start: each run is
+/// laid out on its own, so pieces of bidirectional text would come out in the wrong order, and a
+/// browser's carets (prefix widths) climb whatever the direction.
+fn ink_runs(
+    label: &str,
+    carets: &[f32],
+    ink_at: impl Fn(f32) -> Rgba,
+) -> Vec<(usize, usize, Rgba)> {
+    let split = carets.windows(2).all(|w| w[0] <= w[1]) && !label.chars().any(right_to_left);
+    let mut runs: Vec<(usize, usize, Rgba)> = Vec::new();
+    let mut chars = 0;
+    for (byte, g) in label.grapheme_indices(true) {
+        let end = chars + g.chars().count();
+        let ink = match (carets.get(chars), carets.get(end)) {
+            (Some(a), Some(b)) if split => ink_at((a + b) / 2.0),
+            _ => runs.first().map_or_else(|| ink_at(0.0), |r| r.2),
+        };
+        if runs.last().is_none_or(|r| r.2 != ink) {
+            runs.push((byte, chars, ink));
+        }
+        chars = end;
+    }
+    runs
+}
+
+/// A character of a right-to-left script, or a mark or control that sets text right to left
+/// (the blocks Unicode assigns to such scripts; generous on purpose: a false hit only keeps a
+/// label in one ink).
+fn right_to_left(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0590}'..='\u{08FF}'
+            | '\u{200F}'
+            | '\u{202B}'
+            | '\u{202E}'
+            | '\u{2067}'
+            | '\u{FB1D}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFF}'
+            | '\u{10800}'..='\u{10FFF}'
+            | '\u{1E800}'..='\u{1EFFF}'
+    )
+}
+
 /// Whichever of the palette's ink and ground reads better on `fill` (by relative luminance).
 pub fn ink_on(fill: Rgba, p: &Palette) -> Rgba {
     let lum = |c: Rgba| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
@@ -1246,5 +1727,50 @@ pub fn ink_on(fill: Rgba, p: &Palette) -> Rgba {
         p.foreground
     } else {
         p.background
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PALE: Rgba = Rgba::new(1.0, 1.0, 1.0, 1.0);
+    const DARK: Rgba = Rgba::new(0.0, 0.0, 0.0, 1.0);
+
+    /// Carets one per char, 6 pt apart, climbing (a browser's prefix widths climb whatever the
+    /// direction); ink pale before `edge`, dark after.
+    fn split(label: &str, edge: f32) -> Vec<(usize, usize, Rgba)> {
+        let carets: Vec<f32> = (0..=label.chars().count())
+            .map(|i| i as f32 * 6.0)
+            .collect();
+        ink_runs(label, &carets, |x| if x < edge { PALE } else { DARK })
+    }
+
+    #[test]
+    fn a_left_to_right_title_splits_where_the_ink_changes() {
+        assert_eq!(split("abcd", 13.0), vec![(0, 0, PALE), (2, 2, DARK)]);
+        assert_eq!(split("abcd", 100.0), vec![(0, 0, PALE)], "one ink, one run");
+        assert_eq!(split("", 13.0), vec![]);
+    }
+
+    #[test]
+    fn a_cluster_takes_one_ink_by_its_centre() {
+        // "e" and its accent are one cluster (chars 1..3, centre 12): it is never split.
+        assert_eq!(split("ae\u{301}b", 10.0), vec![(0, 0, PALE), (1, 1, DARK)]);
+        assert_eq!(split("ae\u{301}b", 13.0), vec![(0, 0, PALE), (4, 3, DARK)]);
+    }
+
+    #[test]
+    fn right_to_left_text_stays_one_run_even_where_its_carets_climb() {
+        // Each run is laid out on its own: "של" left of "ום" reads "ום של", not "שלום".
+        assert_eq!(split("שלום", 13.0), vec![(0, 0, PALE)]);
+        assert_eq!(split("Sprint שלום", 13.0), vec![(0, 0, PALE)]);
+        assert_eq!(split("مرحبا", 13.0), vec![(0, 0, PALE)]);
+        // Carets that do not climb (a platform that places them right to left): one run.
+        let falling = [18.0, 12.0, 6.0, 0.0];
+        assert_eq!(
+            ink_runs("abc", &falling, |x| if x < 9.0 { PALE } else { DARK }).len(),
+            1
+        );
     }
 }

@@ -56,6 +56,10 @@ type manifest struct {
 	VersionCmd  string   `yaml:"version_cmd"`
 	Version     string   `yaml:"version"`
 	NotesPaths  []string `yaml:"notes_paths"` // scope AI release notes to these paths (monorepos)
+	// UpdateFiles are globs (repo-relative, like artifact) for build outputs
+	// shipped beside the artifact, every match: an updater's feed and
+	// blockmaps (electron-builder's latest-mac.yml, *.zip.blockmap).
+	UpdateFiles []string `yaml:"update_files"`
 	// Hold builds the app at the ship's version and never uploads it: an app on
 	// a release train before its first release.
 	Hold bool `yaml:"hold"`
@@ -366,9 +370,30 @@ func ship(args []string) error {
 		}
 		jobs = append(jobs, job)
 	}
-	results := make([]shipResult, 0, len(jobs))
+	// Every app builds and is checked before any app uploads: a train's second
+	// app with a missing feed or a bad name must fail while nothing is live.
+	// A train's builds share this directory, so each app's checked files are
+	// copied aside: a later build cannot change or delete them before upload.
+	stageDir := ""
+	if len(jobs) > 1 {
+		d, err := os.MkdirTemp("", "pultik-ship-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(d)
+		stageDir = d
+	}
+	staged := make([]stagedShip, 0, len(jobs))
 	for _, job := range jobs {
-		r, err := publishShip(job, version, dir, o)
+		s, err := stageShip(job, version, dir, stageDir, o)
+		if err != nil {
+			return err
+		}
+		staged = append(staged, s)
+	}
+	results := make([]shipResult, 0, len(staged))
+	for _, s := range staged {
+		r, err := uploadShip(s, version, o)
 		if err != nil {
 			return err
 		}
@@ -391,8 +416,8 @@ func ship(args []string) error {
 func trainApps(m manifest, file, only string) ([]manifest, error) {
 	apps := []manifest{m}
 	if len(m.Apps) > 0 {
-		if m.App != "" || m.Build != "" || m.Artifact != "" || m.Audience != "" || m.GitHubOrg != "" {
-			return nil, fmt.Errorf("%s: a release train sets `app`, `build`, `artifact`, `audience` and `github_org` on each entry of `apps`, never at the top", file)
+		if m.App != "" || m.Build != "" || m.Artifact != "" || len(m.UpdateFiles) > 0 || m.Audience != "" || m.GitHubOrg != "" {
+			return nil, fmt.Errorf("%s: a release train sets `app`, `build`, `artifact`, `update_files`, `audience` and `github_org` on each entry of `apps`, never at the top", file)
 		}
 		apps = make([]manifest, 0, len(m.Apps))
 		for _, a := range m.Apps {
@@ -435,6 +460,16 @@ func trainApps(m manifest, file, only string) ([]manifest, error) {
 			}
 		default:
 			return nil, fmt.Errorf("%s: %q has unsupported audience %q — set `audience` to public or team", file, a.App, a.Audience)
+		}
+		for _, pattern := range a.UpdateFiles {
+			// The matches only exist after the build; the pattern's syntax is
+			// knowable now, before anything builds.
+			if strings.TrimSpace(pattern) == "" {
+				return nil, fmt.Errorf("%s: %q has an empty `update_files` pattern", file, a.App)
+			}
+			if _, err := filepath.Match(pattern, ""); err != nil {
+				return nil, fmt.Errorf("%s: %q `update_files` pattern %q: %w", file, a.App, pattern, err)
+			}
 		}
 		if seen[a.App] {
 			return nil, fmt.Errorf("%s lists app %q twice", file, a.App)
@@ -481,7 +516,22 @@ func prepareShip(m manifest, version, dir string, o shipOpts) (shipJob, error) {
 	// Refuse to quietly replace a published release. Re-running a ship after a
 	// mid-flight failure is normal; overwriting what users already downloaded
 	// is not — say so before the build, when it still costs nothing.
-	if !o.allowOverwrite && !o.dryRun && alreadyShipped(m.App, version, m.Audience) {
+	// An app with update_files never replaces a version in place, even with
+	// --allow-overwrite: its live release.json keeps pointing updaters at the
+	// version while the zip, feed and blockmaps change one PUT at a time, so an
+	// updater could read a feed and a zip from different builds. Publishing
+	// release.json last protects a new version only.
+	// That guard fails closed: an inventory that cannot be read is no proof the
+	// version is new, so an updater release stops here instead of risking it.
+	if !o.dryRun && len(m.UpdateFiles) > 0 {
+		shipped, err := shippedState(m.App, version, m.Audience)
+		if err != nil {
+			return shipJob{}, fmt.Errorf("%s %s: cannot read the counter's inventory to confirm this version is new (%v); an app with update_files is never replaced in place, so the ship stops", m.Name, version, err)
+		}
+		if shipped {
+			return shipJob{}, fmt.Errorf("%s %s is already on the counter, and an app with update_files is never replaced in place (updaters could mix two builds) — bump the version", m.Name, version)
+		}
+	} else if !o.allowOverwrite && !o.dryRun && alreadyShipped(m.App, version, m.Audience) {
 		return shipJob{}, fmt.Errorf("%s %s is already on the counter — bump the version, or pass --allow-overwrite to replace it", m.Name, version)
 	}
 
@@ -495,9 +545,34 @@ func prepareShip(m manifest, version, dir string, o shipOpts) (shipJob, error) {
 	return shipJob{m: m, channel: channel, notes: notes}, nil
 }
 
+// stagedShip is one app built and checked, ready to upload.
+type stagedShip struct {
+	m              manifest
+	rel            release
+	artifact       string // the build output, reported in the result
+	uploadArtifact string // the bytes uploaded: artifact, or its staged copy
+	iconPath       string
+	updateFiles    []updateFile
+}
+
 // publishShip builds one prepared app and puts it on the counter — unless it
-// is held or the ship is a dry run.
+// is held or the ship is a dry run. Nothing builds between its staging and
+// its upload, so it uploads the build outputs in place.
 func publishShip(job shipJob, version, dir string, o shipOpts) (shipResult, error) {
+	s, err := stageShip(job, version, dir, "", o)
+	if err != nil {
+		return shipResult{}, err
+	}
+	return uploadShip(s, version, o)
+}
+
+// stageShip builds one prepared app and resolves and checks everything it
+// will upload (artifact, icon, update files), uploading nothing. A train
+// stages every app before it uploads the first, so a later app's missing
+// feed or bad name fails the ship while nothing is on the counter. With a
+// stageDir it copies those files there and hashes the copies, so a later
+// app's build cannot change what was checked.
+func stageShip(job shipJob, version, dir, stageDir string, o shipOpts) (stagedShip, error) {
 	m, channel, notes := job.m, job.channel, job.notes
 	if m.Build != "" && !o.skipBuild {
 		step("build: " + m.Build)
@@ -507,7 +582,7 @@ func publishShip(job shipJob, version, dir string, o shipOpts) (shipResult, erro
 		cmd.Stdout = uiOut
 		cmd.Stderr = os.Stderr
 		if err := cmd.Run(); err != nil {
-			return shipResult{}, fmt.Errorf("%s: build failed: %w", m.App, err)
+			return stagedShip{}, fmt.Errorf("%s: build failed: %w", m.App, err)
 		}
 		ok("built")
 	} else if m.Build != "" {
@@ -517,7 +592,7 @@ func publishShip(job shipJob, version, dir string, o shipOpts) (shipResult, erro
 	// Artifact: newest glob match.
 	matches, err := filepath.Glob(filepath.Join(dir, m.Artifact))
 	if err != nil || len(matches) == 0 {
-		return shipResult{}, fmt.Errorf("no artifact matches %s", m.Artifact)
+		return stagedShip{}, fmt.Errorf("no artifact matches %s", m.Artifact)
 	}
 	sort.Slice(matches, func(i, j int) bool {
 		fi, _ := os.Stat(matches[i])
@@ -528,13 +603,19 @@ func publishShip(job shipJob, version, dir string, o shipOpts) (shipResult, erro
 		return fi.ModTime().After(fj.ModTime())
 	})
 	artifact := matches[0]
-	info, err := os.Stat(artifact)
-	if err != nil {
-		return shipResult{}, err
+	uploadArtifact := artifact
+	if stageDir != "" {
+		if uploadArtifact, err = stageCopy(stageDir, m.App, "artifact", artifact); err != nil {
+			return stagedShip{}, fmt.Errorf("%s: staging the artifact: %w", m.App, err)
+		}
 	}
-	sum, err := fileSha256(artifact)
+	info, err := os.Stat(uploadArtifact)
 	if err != nil {
-		return shipResult{}, err
+		return stagedShip{}, err
+	}
+	sum, err := fileSha256(uploadArtifact)
+	if err != nil {
+		return stagedShip{}, err
 	}
 	ok("artifact %s (%s, sha256 %s…)", filepath.Base(artifact), humanSize(info.Size()), sum[:12])
 
@@ -544,14 +625,41 @@ func publishShip(job shipJob, version, dir string, o shipOpts) (shipResult, erro
 	if m.IconFile != "" {
 		iconPath = filepath.Join(dir, m.IconFile)
 		if _, err := os.Stat(iconPath); err != nil {
-			return shipResult{}, fmt.Errorf("icon_file: %w", err)
+			return stagedShip{}, fmt.Errorf("icon_file: %w", err)
 		}
 		if !strings.EqualFold(filepath.Ext(iconPath), ".png") {
-			return shipResult{}, fmt.Errorf("icon_file must be a PNG (square, full-bleed, ≥256px)")
+			return stagedShip{}, fmt.Errorf("icon_file must be a PNG (square, full-bleed, ≥256px)")
+		}
+		if stageDir != "" {
+			if iconPath, err = stageCopy(stageDir, m.App, "icon", iconPath); err != nil {
+				return stagedShip{}, fmt.Errorf("%s: staging the icon: %w", m.App, err)
+			}
 		}
 		ok("icon %s", m.IconFile)
 	} else {
 		fmt.Fprintf(uiOut, "%s▸ no icon_file — the marketplace shows the emoji fallback%s\n", dim, reset)
+	}
+
+	// Update files are build outputs too, so they resolve here, after the
+	// build and before any upload: a missing feed fails the ship while nothing
+	// of this version is on the counter yet.
+	updateFiles, err := resolveUpdateFiles(dir, m, filepath.Base(artifact))
+	if err != nil {
+		return stagedShip{}, fmt.Errorf("%s: %w", m.App, err)
+	}
+	for i, f := range updateFiles {
+		if stageDir != "" {
+			staged, err := stageCopy(stageDir, m.App, "update", f.Path)
+			if err != nil {
+				return stagedShip{}, fmt.Errorf("%s: staging %s: %w", m.App, f.Name, err)
+			}
+			st, err := os.Stat(staged)
+			if err != nil {
+				return stagedShip{}, err
+			}
+			updateFiles[i].staged, updateFiles[i].Size = staged, st.Size()
+		}
+		ok("update file %s (%s)", f.Name, humanSize(updateFiles[i].Size))
 	}
 
 	rel := release{
@@ -563,10 +671,16 @@ func publishShip(job shipJob, version, dir string, o shipOpts) (shipResult, erro
 	if iconPath != "" {
 		rel.IconFile = "icon.png"
 	}
+	return stagedShip{m: m, rel: rel, artifact: artifact, uploadArtifact: uploadArtifact, iconPath: iconPath, updateFiles: updateFiles}, nil
+}
 
+// uploadShip puts one staged app on the counter — unless it is held or the
+// ship is a dry run.
+func uploadShip(s stagedShip, version string, o shipOpts) (shipResult, error) {
+	m, rel, artifact, iconPath, updateFiles, notes := s.m, s.rel, s.artifact, s.iconPath, s.updateFiles, s.rel.Notes
 	if m.Hold {
 		fmt.Fprintf(uiOut, "%s▸ %s %s held — built, not uploaded%s\n", dim, m.Name, version, reset)
-		return newShipResult(rel, artifact, o.dryRun, true), nil
+		return newShipResult(rel, artifact, updateFiles, o.dryRun, true), nil
 	}
 	fmt.Fprintf(uiOut, "\n%s%s %s %s%s → %s/%s\n", bold, m.Icon, m.Name, version, reset, baseURL(), m.App)
 	if notes != "" {
@@ -574,7 +688,7 @@ func publishShip(job shipJob, version, dir string, o shipOpts) (shipResult, erro
 	}
 	if o.dryRun {
 		fmt.Fprintf(uiOut, "%s▸ dry run — nothing uploaded%s\n", dim, reset)
-		return newShipResult(rel, artifact, true, false), nil
+		return newShipResult(rel, artifact, updateFiles, true, false), nil
 	}
 	if !o.yes {
 		if !interactive() {
@@ -589,9 +703,21 @@ func publishShip(job shipJob, version, dir string, o shipOpts) (shipResult, erro
 	if err != nil {
 		return shipResult{}, err
 	}
+	// Order matters: release.json goes LAST. Publishing it is what makes this
+	// version the app's latest (the shelf's /get and /releases/{app}/latest/…
+	// follow it), so everything it stands for, the artifact and an updater's
+	// feed and blockmaps, must already be on the shelf. An updater that saw a
+	// new latest before its latest-mac.yml landed would fetch a 404 or, worse,
+	// the previous version's feed.
 	step("uploading artifact")
-	if err := putFile(token, fmt.Sprintf("%s/api/releases/%s/%s/artifact/%s", baseURL(), m.App, version, rel.Artifact), artifact); err != nil {
+	if err := putFile(token, fmt.Sprintf("%s/api/releases/%s/%s/artifact/%s", baseURL(), m.App, version, rel.Artifact), s.uploadArtifact); err != nil {
 		return shipResult{}, err
+	}
+	for _, f := range updateFiles {
+		step("uploading update file " + f.Name)
+		if err := putFile(token, fmt.Sprintf("%s/api/releases/%s/%s/artifact/%s", baseURL(), m.App, version, f.Name), f.uploadPath()); err != nil {
+			return shipResult{}, err
+		}
 	}
 	if iconPath != "" {
 		step("uploading icon")
@@ -609,26 +735,126 @@ func publishShip(job shipJob, version, dir string, o shipOpts) (shipResult, erro
 		dim, reset, baseURL(),
 		dim, reset, baseURL(), m.App, version, rel.Artifact,
 		dim, reset, baseURL(), m.App)
-	return newShipResult(rel, artifact, false, false), nil
+	return newShipResult(rel, artifact, updateFiles, false, false), nil
 }
+
+// updateFile is one resolved update_files match, uploaded under its base name.
+type updateFile struct {
+	Name string `json:"name"`
+	Size int64  `json:"size"`
+	Path string `json:"path"`
+	// staged is the private copy a train uploads instead of Path ("" = Path).
+	staged string
+}
+
+func (f updateFile) uploadPath() string {
+	if f.staged != "" {
+		return f.staged
+	}
+	return f.Path
+}
+
+// stageCopy copies src to stageDir/<app>/<sub>/<base>, the bytes a train
+// uploads: a later app's build in the same directory cannot change or delete
+// them after they were checked and hashed.
+func stageCopy(stageDir, app, sub, src string) (string, error) {
+	dstDir := filepath.Join(stageDir, app, sub)
+	if err := os.MkdirAll(dstDir, 0o700); err != nil {
+		return "", err
+	}
+	dst := filepath.Join(dstDir, filepath.Base(src))
+	in, err := os.Open(src)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return "", err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return "", err
+	}
+	return dst, out.Close()
+}
+
+// resolveUpdateFiles expands m.UpdateFiles against dir. Every pattern must
+// match, every match ships, and each lands in the version's directory under
+// its base name, so a name the shelf would refuse, or one that would replace
+// the artifact, the icon or release.json, fails here before any upload.
+func resolveUpdateFiles(dir string, m manifest, artifactName string) ([]updateFile, error) {
+	if len(m.UpdateFiles) == 0 {
+		return nil, nil
+	}
+	reserved := map[string]string{
+		strings.ToLower(artifactName): "the artifact",
+		"release.json":                "the release metadata",
+		"icon.png":                    "the icon",
+	}
+	if m.Audience == "team" {
+		reserved["index.html"] = "a team app's index page" // the shelf refuses it for team apps
+	}
+	byName := map[string]string{}
+	var files []updateFile
+	for _, pattern := range m.UpdateFiles {
+		matches, err := filepath.Glob(filepath.Join(dir, pattern))
+		if err != nil {
+			return nil, fmt.Errorf("update_files pattern %q: %w", pattern, err)
+		}
+		if len(matches) == 0 {
+			return nil, fmt.Errorf("update_files pattern %q matches no file", pattern)
+		}
+		sort.Strings(matches)
+		for _, path := range matches {
+			info, err := os.Stat(path)
+			if err != nil {
+				return nil, fmt.Errorf("update_files %s: %w", path, err)
+			}
+			if !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("update_files pattern %q matches %s, which is not a file", pattern, path)
+			}
+			name := filepath.Base(path)
+			if !validDownloadName.MatchString(name) {
+				return nil, fmt.Errorf("update_files %s: the shelf only accepts names matching %s", path, validDownloadName)
+			}
+			if what, taken := reserved[strings.ToLower(name)]; taken {
+				return nil, fmt.Errorf("update_files %s: %s would replace %s", path, name, what)
+			}
+			key := strings.ToLower(name)
+			if prev, dup := byName[key]; dup {
+				return nil, fmt.Errorf("update_files: %s and %s would both upload as %s", prev, path, name)
+			}
+			byName[key] = path
+			files = append(files, updateFile{Name: name, Size: info.Size(), Path: path})
+		}
+	}
+	return files, nil
+}
+
+// validDownloadName is the shelf's file-name rule (exampleapp-apps downloads.go):
+// one path segment, no traversal, a sane charset.
+var validDownloadName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 // shipResult is the machine-readable half of a ship: everything a caller
 // would otherwise have to scrape out of decorated prose. A train prints one
 // per app, as an array.
 type shipResult struct {
 	release
-	ArtifactPath string `json:"artifact_path"`
-	DryRun       bool   `json:"dry_run"`
-	Held         bool   `json:"held,omitempty"`
-	Download     string `json:"download"`
-	Stable       string `json:"stable"`
-	Page         string `json:"page"`
+	ArtifactPath string       `json:"artifact_path"`
+	UpdateFiles  []updateFile `json:"update_files,omitempty"`
+	DryRun       bool         `json:"dry_run"`
+	Held         bool         `json:"held,omitempty"`
+	Download     string       `json:"download"`
+	Stable       string       `json:"stable"`
+	Page         string       `json:"page"`
 }
 
-func newShipResult(rel release, artifactPath string, dryRun, held bool) shipResult {
+func newShipResult(rel release, artifactPath string, updateFiles []updateFile, dryRun, held bool) shipResult {
 	return shipResult{
 		release:      rel,
 		ArtifactPath: artifactPath,
+		UpdateFiles:  updateFiles,
 		DryRun:       dryRun,
 		Held:         held,
 		Download:     fmt.Sprintf("%s/releases/%s/%s/%s", baseURL(), rel.App, rel.Version, rel.Artifact),
@@ -709,15 +935,25 @@ func releaseInventory(audience ...string) ([]struct {
 		return nil, fmt.Errorf("release inventory: HTTP %d", resp.StatusCode)
 	}
 	var data struct {
-		Apps []struct {
+		Apps *[]struct {
 			ID       string    `json:"id"`
 			Releases []release `json:"releases"`
 		} `json:"apps"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+	dec := json.NewDecoder(resp.Body)
+	if err := dec.Decode(&data); err != nil {
 		return nil, err
 	}
-	return data.Apps, nil
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("release inventory: unexpected data after the JSON answer")
+	}
+	// The shelf always sends an `apps` array, empty or not. A 200 without one
+	// (`{}`, `null`, another service's JSON) is no inventory, and must not
+	// read as "nothing shipped" to a caller that fails closed.
+	if data.Apps == nil {
+		return nil, fmt.Errorf("release inventory: the answer holds no apps list")
+	}
+	return *data.Apps, nil
 }
 
 // alreadyShipped reports whether this exact version is on the counter. It
@@ -727,9 +963,16 @@ func releaseInventory(audience ...string) ([]struct {
 // ship. Unknown (offline, malformed) answers false: never block a release on
 // a failed lookup, the upload itself is the backstop.
 func alreadyShipped(app, version string, audience ...string) bool {
+	shipped, err := shippedState(app, version, audience...)
+	return err == nil && shipped
+}
+
+// shippedState is alreadyShipped that tells a failed lookup apart from a
+// version that is not there, for callers that must fail closed.
+func shippedState(app, version string, audience ...string) (bool, error) {
 	apps, err := releaseInventory(audience...)
 	if err != nil {
-		return false
+		return false, err
 	}
 	for _, a := range apps {
 		if a.ID != app {
@@ -737,11 +980,11 @@ func alreadyShipped(app, version string, audience ...string) bool {
 		}
 		for _, r := range a.Releases {
 			if strings.EqualFold(r.Version, version) {
-				return true
+				return true, nil
 			}
 		}
 	}
-	return false
+	return false, nil
 }
 
 // ── init ────────────────────────────────────────────────────────────────────

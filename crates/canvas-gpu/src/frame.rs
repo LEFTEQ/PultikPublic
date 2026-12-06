@@ -102,6 +102,13 @@ pub struct Frame {
     pub atlas_reset: bool,
     /// A dash flows: the frame changes with the clock, so its host keeps redrawing it.
     pub animated: bool,
+    /// The images drawn from the atlas, each with the slot its quad samples: the renderer's
+    /// word that an image was placed. One that drew as the placeholder tile, or was clipped
+    /// out, is not here.
+    pub images: Vec<(u64, AtlasEntry)>,
+    /// The images an op asked for inside a clip that leaves no part of them on screen (off the
+    /// viewport, or an empty clip): the renderer's word that there was no picture to place.
+    pub clipped: Vec<u64>,
     /// The clip stack's buffer, kept so a steady rebuild allocates nothing.
     clip_stack: Vec<Rect>,
     /// Paths' geometry, kept across builds.
@@ -167,6 +174,8 @@ impl Frame {
         self.path_vertices.clear();
         self.path_indices.clear();
         self.batches.clear();
+        self.images.clear();
+        self.clipped.clear();
         self.clear = premul64(dl.clear);
         self.atlas_reset = false;
         self.animated = false;
@@ -548,10 +557,12 @@ impl Builder<'_> {
     /// rect from the colour atlas; one it does not have draws as a placeholder tile.
     fn image(&mut self, i: &Image) {
         if self.clipped_out() {
+            self.frame.clipped.push(i.image.0);
             return;
         }
         match self.text.entry(AtlasKey::Image(i.image.0), self.evict) {
             Some(e) if e.kind == PageKind::Color => {
+                self.frame.images.push((i.image.0, e));
                 let s = self.s();
                 let (x, y) = ((i.rect.x * s).round(), (i.rect.y * s).round());
                 let quad = [
