@@ -237,7 +237,7 @@ struct MergeCanvas: NSViewRepresentable {
         }
         view.setShowsBase(showsBase)
         let shown = context.environment.bodyShown
-        view.setDrawing(context.environment.panelIsPresented && shown)
+        view.setDrawing(context.environment.panelSession?.isPresented == true && shown)
         if active {
             MergeCanvasView.active = view
             // As `CodeCanvas`: a staged workbench hands its canvas no request

@@ -23,6 +23,7 @@
 #   tools/panel-drive.sh metrics [/tmp/mem.json]   # footprint + summon time, also hidden
 #   tools/panel-drive.sh github-pause             # simulate a GitHub breaker pause (Debug only)
 #   tools/panel-drive.sh github-resume            # clear that Debug pause
+#   tools/panel-drive.sh summon-bench '[rounds] [cold|warm]' # a summon's cost, cold (tree dropped first) and warm: its frame, until idle, the work after it
 #   tools/panel-drive.sh stalls start|stop        # main-thread busy stretches between the two: p50/p95/max, stalls > 8.3 ms, hitches > 50 ms
 #   tools/panel-drive.sh frame                     # any build: window inside its screen? exit 1 if not
 #   tools/panel-drive.sh firing 'DiskFull,warning:Slow'  # inject firing alerts (critical unless prefixed); '' clears
@@ -49,6 +50,7 @@ case "$cmd" in
   close|github-pause|github-resume) ;;
   query|size|mac-stop|home-toggle|mark|diff-fixture|gutter|timeline-demo) PD_TEXT="${1-}" ;;
   scroll-bench) PD_TEXT="${1-}"; PD_PATH=/tmp/pultik-scroll-bench.json ;;
+  summon-bench) PD_TEXT="${1:-10}"; PD_PATH=/tmp/pultik-summon-bench.json ;;
   timeline-bench)
     # The recorded busiest CI day (2026-10-13, build-server) unless another page is named.
     fixture="${2:-$(cd "$(dirname "$0")/.." && pwd)/Apps/Pultik/Tests/Fixtures/semafor/build-server-ci-busiest-day.json}"
@@ -64,7 +66,7 @@ case "$cmd" in
   metrics) PD_PATH="${1:-/tmp/pultik-panel-metrics.json}" ;;
   frame) ;;
   firing) PD_TEXT="${1-}" ;;
-  *) sed -n '2,36p' "$0"; exit 2 ;;
+  *) sed -n '2,37p' "$0"; exit 2 ;;
 esac
 
 post() {
@@ -81,7 +83,7 @@ post() {
 }
 
 case "$cmd" in
-  scroll-bench|pr-verb|timeline-bench|timeline-scrub)
+  scroll-bench|summon-bench|pr-verb|timeline-bench|timeline-scrub)
     # The bench runs for seconds: a 5,000-line diff at 5,000 pt/s takes ~20.
     rm -f "$PD_PATH"
     post

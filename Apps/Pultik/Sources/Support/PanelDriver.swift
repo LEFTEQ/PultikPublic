@@ -64,6 +64,9 @@ enum PanelDriver {
             ProbeGate.shared.failed(.github, .unreachable("Debug verification pause"))
         case "github-resume":
             ProbeGate.shared.succeeded(.github)
+        case "summon-bench":
+            guard let path = info["path"] else { return }
+            SummonBench.run(info["text"] ?? "", app: app, path: path)
         case "stalls":
             // Main-thread busy stretches between `start` and `stop` (the sluggishness bench).
             if info["text"] == "start" {

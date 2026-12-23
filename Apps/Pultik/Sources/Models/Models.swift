@@ -704,13 +704,10 @@ struct CIThroughput: Equatable, Codable {
     /// The hour `at` falls in, in Semafor's zone; nil when either is unreadable.
     var currentHour: Int? {
         guard let zone = TimeZone(identifier: tz) else { return nil }
-        let formatter = ISO8601DateFormatter()
-        var date = formatter.date(from: at)
-        if date == nil {
-            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            date = formatter.date(from: at)
-        }
-        guard let date else { return nil }
+        // Read in a view body: a parse strategy, never an `ISO8601DateFormatter` (2 ms each).
+        guard let date = (try? Date(at, strategy: Date.ISO8601FormatStyle()))
+            ?? (try? Date(at, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+        else { return nil }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = zone
         return calendar.component(.hour, from: date)

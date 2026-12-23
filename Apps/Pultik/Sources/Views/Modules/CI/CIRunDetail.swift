@@ -87,7 +87,7 @@ private struct RunDetailLoader<Content: View>: View {
     let store: StatusStore
     let ref: CIRunRef
     @ViewBuilder var content: (CIRunDetail, WorkflowGraph?) -> Content
-    @Environment(\.panelIsPresented) private var presented
+    @PanelPresented private var presented
     @State private var detail: CIRunDetail?
     @State private var graph: WorkflowGraph?
     @State private var failure: String?
@@ -104,6 +104,7 @@ private struct RunDetailLoader<Content: View>: View {
         let rerun: Int
         let confirmed: Int
         let live: [CILiveJob]
+        let presented: Bool
     }
 
     var body: some View {
@@ -120,7 +121,8 @@ private struct RunDetailLoader<Content: View>: View {
             }
         }
         .task(id: LoadKey(ref: ref, rerun: CIRerunCenter.shared.generations[ref.runID] ?? 0,
-                          confirmed: store.ciConfirmReads, live: store.ciLive?.jobs[ref.runID] ?? [])) {
+                          confirmed: store.ciConfirmReads, live: store.ciLive?.jobs[ref.runID] ?? [], presented: presented)) {
+            guard presented || detail == nil else { return }
             await load()
             // Live while visible: a running run is read again every 30 s.
             while !Task.isCancelled, presented, detail?.run.status != .completed {
@@ -153,7 +155,7 @@ private struct RunCardHeader: View {
     let ref: CIRunRef
     let detail: CIRunDetail
     let graph: WorkflowGraph?
-    @Environment(\.panelIsPresented) private var presented
+    @PanelPresented private var presented
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -259,7 +261,7 @@ struct RunColumns: View {
             column(2, logTitle(job), width: nil) { logList }
         }
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.tile, style: .continuous))
-        .task(id: LogKey(job: job?.id, status: job?.status)) { await loadLog(job) }
+        .onEntering(LogKey(job: job?.id, status: job?.status)) { await loadLog(job) }
         .onChange(of: columnIDs, initial: true) { _, ids in
             guard let router, router.stack.last == walk else { return }
             router.setCardColumns(ids)

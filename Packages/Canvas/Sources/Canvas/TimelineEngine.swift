@@ -157,7 +157,7 @@ public final class TimelineEngine {
         }
     }
 
-    /// Release the GPU device (the panel's tree release); the data stays.
+    /// Release the GPU device (the panel's hidden release); the data stays.
     public func detach() { canvas_timeline_detach(handle) }
 
     /// Present in step with the display (the default) or as soon as a frame is done.

@@ -123,6 +123,9 @@ lto = "fat"
 panic = "abort"
 strip = true
 
+[profile.release.build-override]
+strip = "none"
+
 [profile.ffi-release]
 inherits = "release"
 panic = "unwind"

@@ -45,7 +45,9 @@ extension StatusStore {
 
     /// An open panel has shown every red card: stop their dots pulsing.
     func markProdSeen() {
-        prodSeenRed.formUnion(prodGlance.redKeys)
+        let red = prodGlance.redKeys
+        guard !prodSeenRed.isSuperset(of: red) else { return }
+        prodSeenRed.formUnion(red)
     }
 
     /// One `gated(.hlidac)` call at a time: the fast lane and an explicit

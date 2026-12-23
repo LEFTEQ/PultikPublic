@@ -39,9 +39,9 @@ enum OverviewURL {
 /// holds where the panel is; `KeyboardCoordinator` routes every key.
 struct StatusPanelView: View {
     let store: StatusStore
-    /// Show/hide signal from the warm panel — this view lives through quick
-    /// summons until the idle release, so per-open work hangs off this, not
-    /// off `onAppear`.
+    /// Show/hide signal from the warm panel — this view is built hidden and
+    /// outlives every summon, so per-open work hangs off this, not off
+    /// `onAppear`. It bumps just after the first frame of a summon.
     let session: PanelSession
     /// Which of Now first's PR-tile folds are open — repo slugs for their
     /// ready lines, `PRDigest.foldKey` for drafts · stale.
@@ -55,7 +55,7 @@ struct StatusPanelView: View {
 
     /// Where the panel is — module, filter, selection, detail and its card
     /// stack — and the place a summon returns to (stay in Pultík D1).
-    /// `AppDelegate` owns it, so it outlives the 30 s hosting-tree release.
+    /// `AppDelegate` owns it, so it outlives a tree dropped under memory pressure.
     let place: PanelPlace
     var router: ModuleRouter { place.router }
     /// Which module bodies are mounted, and the switch coalescing (D4).
@@ -68,6 +68,8 @@ struct StatusPanelView: View {
     @Environment(\.accessibilityReduceMotion) var reduceMotion
     @FocusState var paletteFocused: Bool
     let keyToken = UUID()
+    /// What rows and links open, handed down once (`RowOpener`).
+    @State var opener = RowOpener()
 
     /// The field's text: the global query, or the entered module's filter.
     /// Writing it applies the dot grammar (`.c failed` enters CI).
@@ -155,10 +157,12 @@ struct StatusPanelView: View {
     /// True while this panel holds MacHealthStore's re-read, the same way.
     @State var macHealthWatching = false
     @State var presentedGeneration: Int?
+    /// This open's state still has to be reset (`panelDidDismiss`).
+    @State var awaitsReset = false
     /// Measured chrome, subtracted from the panel's height below.
     @State var footerHeight: CGFloat = 0
     @State var topBarHeight: CGFloat = 0
-    @State var centreChrome: CGFloat = 0
+    @State var centreChrome: [CentreChrome: CGFloat] = [:]
     var body: some View {
         #if DEBUG
         // A whole-panel update (vt-7781 AC 8): `timeline-bench` tells its slow frames from the engine's.
@@ -166,8 +170,8 @@ struct StatusPanelView: View {
         let _ = PROpenProbe.pass("root")
         #endif
         PanelShell(current: stripModule, scope: searchScope,
-                   signals: ModuleSignals.make(store: store, fanStore: FanStore.shared,
-                                               macHealth: MacHealthStore.shared),
+                   signals: { ModuleSignals.make(store: store, fanStore: FanStore.shared,
+                                                 macHealth: MacHealthStore.shared) },
                    showsHints: { selectedID == nil && query.isEmpty },
                    onSelectModule: selectModule, order: store.moduleOrder,
                    topBarHeight: $topBarHeight, footerHeight: $footerHeight) {
@@ -194,15 +198,13 @@ struct StatusPanelView: View {
                 onMacHealth: { enterMode(.mac) }
             )
         }
-        .environment(\.panelIsPresented, session.isPresented)
+        // Only references that stay the same go down from here: an environment
+        // value that changes has SwiftUI re-check the whole tree beneath it.
+        .environment(\.panelSession, session)
         .environment(router)
-        .environment(\.openRow) { openRow($0) }
+        .environment(\.openRow, opener)
         // A `pultik://` reference in a description opens inside Pultík.
-        .environment(\.openURL, OpenURLAction { url in
-            guard let link = PultikLink(url) else { return .systemAction }
-            openLink(link)
-            return .handled
-        })
+        .environment(\.openURL, opener.openURL)
         // On the root, the search field's ancestor: it lives in the top bar,
         // and Esc from it must peel one layer, never fall through to the
         // panel's cancelOperation and close everything.
@@ -220,11 +222,16 @@ struct StatusPanelView: View {
         }
         #endif
         .onAppear {
+            opener.open = { openRow($0) }
+            opener.link = { openLink($0) }
+            warmth.keepHot = store.keepHotModules
+            warmth.prebuild()
             // A cold summon can mark the session presented before the first
             // body appears. Warm summons use the session changes below.
             if session.isPresented { panelDidPresent() }
         }
-        .onChange(of: session.generation) { panelDidPresent() }
+        // In its own view: read here, every summon re-ran the whole panel.
+        .background(SessionWatch(session: session, presented: panelDidPresent, dismissed: panelDidDismiss))
         // A critical landing while the panel is open is on screen already —
         // the Firing rail has no unread styling to carry it, so it is seen.
         .onChange(of: store.firingAlerts) {
@@ -238,9 +245,6 @@ struct StatusPanelView: View {
         }
         .onChange(of: store.prodUnreachableSince) {
             if session.isPresented, store.isSectionVisible("prod") { store.markProdSeen() }
-        }
-        .onChange(of: session.isPresented) { _, presented in
-            if !presented { panelDidDismiss() }
         }
         .onChange(of: NowStore.shared.queue) { old, new in nowQueueChanged(from: old, to: new) }
         // In its own view: read here, the selection re-ran the whole panel on every arrow key.
@@ -258,7 +262,7 @@ struct StatusPanelView: View {
     /// once the keys settle (a warm body at once).
     func placeChanged(from old: ModuleRouter.Place, to new: ModuleRouter.Place) {
         guard old.module != new.module else {
-            if old.view != new.view { store.setVisibleModule(new.module ?? .home, view: new.view) }
+            if old.view != new.view, session.isPresented { store.setVisibleModule(new.module ?? .home, view: new.view) }
             return
         }
         departing = old.module.map { ($0, ModuleInputs(filter: old.filter, selection: old.selection,
@@ -266,9 +270,24 @@ struct StatusPanelView: View {
                                                        inspectorOpen: old.inspectorOpen, stack: old.stack,
                                                        view: old.view)) }
         // Entering with a detail open is an explicit open, not a walk
-        // along the strip: nothing to coalesce, so the body shows at once.
-        warmth.request(new.module ?? .home, immediate: new.detailOpen)
-        store.setVisibleModule(new.module ?? .home, view: new.view)
+        // along the strip: nothing to coalesce, so the body shows at once —
+        // as does the hidden panel's move to where the next summon lands,
+        // which no lane may take for a module on screen.
+        warmth.request(new.module ?? .home, immediate: new.detailOpen || !session.isPresented)
+        if session.isPresented { store.setVisibleModule(new.module ?? .home, view: new.view) }
+    }
+
+    /// Hears each open and close of the panel.
+    struct SessionWatch: View {
+        let session: PanelSession
+        let presented: () -> Void
+        let dismissed: () -> Void
+
+        var body: some View {
+            Color.clear
+                .onChange(of: session.generation) { presented() }
+                .onChange(of: session.isPresented) { _, shown in if !shown { dismissed() } }
+        }
     }
 
     /// Hears the router's place: its changes, and D1's dwell (a place rested
@@ -290,21 +309,22 @@ struct StatusPanelView: View {
         }
     }
 
-    /// Per-open work — what lived in `onAppear` back when every summon built a
-    /// fresh view tree.
+    /// Per-open work. The panel is already on screen as `panelDidDismiss`
+    /// left it, so everything here must find nothing to change on an
+    /// ordinary summon: what it does change is a second frame.
     func panelDidPresent() {
         guard presentedGeneration != session.generation else { return }
         presentedGeneration = session.generation
         // An ordered-out host can coalesce dismiss + reopen before SwiftUI
         // observes the hidden state. A fresh opening must reset regardless.
-        panelDidDismiss()
+        if awaitsReset { panelDidDismiss() }
+        awaitsReset = true
         // D1: back to the last place dwelled on (Home after Settings ▸
-        // Panel's timeout); D4: the keep-hot bodies build once it settles.
+        // Panel's timeout).
         place.homeAfter = store.homeAfter
         place.presented()
-        warmth.keepHot = store.keepHotModules
+        if warmth.keepHot != store.keepHotModules { warmth.keepHot = store.keepHotModules }
         warmth.request(router.module ?? .home, immediate: true)
-        warmth.presented()
         store.setVisibleModule(router.module ?? .home, view: router.view)
         // The open this call belongs to. Anything asynchronous started here
         // must check it before writing state back: the view is permanently
@@ -313,7 +333,8 @@ struct StatusPanelView: View {
         let generation = session.generation
         // Triage snapshot: what was resolved before THIS open stays
         // hidden; what gets resolved during it only dims.
-        hiddenResolved = resolvedStore.snapshot()
+        let resolved = resolvedStore.snapshot()
+        if hiddenResolved != resolved { hiddenResolved = resolved }
         // Opening the panel is the read receipt: the badge clears.
         if store.isSectionVisible("firing") { store.markFiringSeen() }
         // The board shows every red deployment: their menu-bar dots stop pulsing.
@@ -326,14 +347,18 @@ struct StatusPanelView: View {
         // expiry window opens on the clock too, not on the radar's daily probe.
         ExpiryRadarStore.shared.recordNowNeeds()
         NowStore.shared.refresh()
-        // Focus once the panel is key; a zero-delay hop is enough. The tree
-        // outlives the summon now, so a dismiss inside those 50 ms would
-        // otherwise re-focus a hidden palette — and leave the binding already
-        // true on the next open, so no focus transition ever fires and the
-        // keyboard goes nowhere. Only the open that scheduled it may focus.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            guard session.isPresented, session.generation == generation else { return }
-            paletteFocused = true
+        // The field kept the focus while hidden (`panelDidDismiss`), so what is
+        // typed right behind ⌥Space already lands in it. Should it have lost
+        // the keys with the binding still true, only a transition brings them
+        // back; and only the open that scheduled it may focus.
+        DispatchQueue.main.async {
+            guard session.isPresented, session.generation == generation,
+                  AppDelegate.shared?.panelFieldFocused == false else { return }
+            paletteFocused = false
+            DispatchQueue.main.async {
+                guard session.isPresented, session.generation == generation else { return }
+                paletteFocused = true
+            }
         }
         KeyboardCoordinator.claim(keyToken, context: { keyContext() }, perform: { perform($0, $1) })
         // Local SMC reads are cheap but pointless off-screen — tick only
@@ -356,6 +381,7 @@ struct StatusPanelView: View {
     /// summons, so everything deallocation used to reset for free is reset
     /// here by hand — each ⌥Space still opens a fresh palette.
     func panelDidDismiss() {
+        awaitsReset = false
         KeyboardCoordinator.resign(keyToken)
         // Balanced with the conditional start above — an unmatched stop
         // would cancel someone else's hold on the tick (Settings' chart).
@@ -367,9 +393,14 @@ struct StatusPanelView: View {
             MacHealthStore.shared.stopWatching()
             macHealthWatching = false
         }
-        paletteFocused = false
-        // The place stays (D1): the next summon restores what was dwelled on.
+        // Focused while hidden: the window keeps its first responder across an
+        // order-out, and one it has to find again costs every summon a walk of
+        // the whole key-view loop.
+        paletteFocused = true
+        // D1: to what was dwelled on, where the next summon lands. A row
+        // resolved while the panel was up leaves with it.
         place.dismissed()
+        hiddenResolved = resolvedStore.snapshot()
         warmth.dismissed()
         store.setVisibleModule(nil)
         nowTombstone = nil

@@ -107,7 +107,7 @@ final class StatusStore {
     /// `"<host>/<run id>"`.
     var semaforRunDetails: [String: SemaforRunDetail] = [:]
     /// Semafor's paged history behind the timelines (vt-7781 WP4), read only
-    /// while a timeline is on screen; purged at the panel's tree release.
+    /// while a timeline is on screen; purged at the panel's hidden release.
     @ObservationIgnored lazy var timelinePages = TimelinePages(source: semaforTimelineSource,
                                                                 repository: QueryRepository.shared)
     /// What the timeline on screen shows — its view sets it; nil = none.

@@ -53,6 +53,15 @@ struct FanDeckView: View {
 
     @State private var helperBusy = false
     @State private var helperError: String?
+    @PanelPresented private var presented
+    /// This deck's hold on the tick, kept balanced.
+    @State private var ticking = false
+
+    private func tick(_ wanted: Bool) {
+        guard wanted != ticking else { return }
+        ticking = wanted
+        if wanted { fanStore.startTicking() } else { fanStore.stopTicking() }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -80,9 +89,10 @@ struct FanDeckView: View {
                 .padding(.top, 10)
             macStats
         }
-        // Readings tick while the deck is on screen, balanced per appearance.
-        .onAppear { fanStore.startTicking() }
-        .onDisappear { fanStore.stopTicking() }
+        // Readings tick while the deck is on screen: the panel's tree keeps it
+        // mounted between visits, so the panel's presence counts too.
+        .onChange(of: presented, initial: true) { _, shown in tick(shown) }
+        .onDisappear { tick(false) }
     }
 
     private var helperHint: some View {

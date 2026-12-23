@@ -612,10 +612,18 @@ final class FanStore {
         }
     }
 
+    /// Off the main thread: "important usage" asks the cache-delete daemon,
+    /// milliseconds in front of the first tick of every summon.
     private func sampleDisk() {
-        let values = try? URL(fileURLWithPath: "/")
-            .resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey])
-        diskFreeBytes = values?.volumeAvailableCapacityForImportantUsage
-        diskTotalBytes = values?.volumeTotalCapacity.map(Int64.init)
+        Task.detached(priority: .utility) { [weak self] in
+            let values = try? URL(fileURLWithPath: "/")
+                .resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey])
+            let free = values?.volumeAvailableCapacityForImportantUsage
+            let total = values?.volumeTotalCapacity.map(Int64.init)
+            await MainActor.run {
+                self?.diskFreeBytes = free
+                self?.diskTotalBytes = total
+            }
+        }
     }
 }

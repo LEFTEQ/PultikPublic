@@ -5,9 +5,9 @@ import Observation
 /// moves with every key, but the body swaps only once the keys settle, so
 /// walking ←/→ past five modules builds only the one it stops on. The last
 /// three modules shown stay mounted, and so do the operator's keep-hot ones
-/// (Settings ▸ Modules) once a summon settles — switching to any of them is
-/// a flip, never a build. While the panel is hidden only the displayed body
-/// stays: nothing renders off screen. Home is the global search's body.
+/// (Settings ▸ Modules), built once in the hidden panel — switching to any of
+/// them is a flip, never a build, and no summon pays for one while the
+/// operator starts typing. Home is the global search's body.
 /// Foundation-only.
 @MainActor
 @Observable
@@ -19,7 +19,7 @@ final class ModuleWarmth {
     static let settle: Duration = .milliseconds(220)
     static let walkSettle: Duration = .milliseconds(320)
     static let walkGap: TimeInterval = 0.5
-    /// How long after a summon the keep-hot bodies are built.
+    /// How long after the panel is built the keep-hot bodies follow.
     static let prebuild: Duration = .milliseconds(450)
 
     /// The body drawn: a module, or `.home` for the global search.
@@ -28,7 +28,7 @@ final class ModuleWarmth {
     private(set) var recent: [PanelModule] = [.home]
     /// Settings ▸ Modules' keep-hot set.
     var keepHot: Set<PanelModule> = ModuleWarmth.defaultHot
-    /// The keep-hot bodies are mounted: the panel is up and has settled.
+    /// The keep-hot bodies are mounted, for as long as the tree lives.
     private(set) var hotMounted = false
     /// Module bodies built since launch — the driver's `moduleBuilds` (AC 12).
     private(set) var builds: [PanelModule: Int] = [:]
@@ -72,21 +72,18 @@ final class ModuleWarmth {
         builds[module, default: 0] += 1
     }
 
-    /// The panel is up: after it settles, the keep-hot bodies are built.
-    func presented() {
-        prebuilding?.cancel()
+    /// The tree exists: once it settles, the keep-hot bodies are built, once.
+    func prebuild() {
+        guard !hotMounted, prebuilding == nil else { return }
         prebuilding = Task { [weak self] in
             try? await Task.sleep(for: Self.prebuild)
-            guard !Task.isCancelled else { return }
             self?.hotMounted = true
         }
     }
 
-    /// Hidden: only the displayed body stays.
+    /// Hidden: the displayed body and the keep-hot ones stay.
     func dismissed() {
-        prebuilding?.cancel()
         pending?.cancel()
-        hotMounted = false
         recent = [displayed]
     }
 

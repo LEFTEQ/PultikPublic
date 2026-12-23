@@ -6,8 +6,11 @@ import Observation
 /// on for 1.5 s while the panel was up — not to the layers an Esc run
 /// passed on its way out. Hidden past `homeAfter`, a summon opens on Home.
 ///
+/// The router moves there as the panel hides, not as it opens, so the hidden
+/// tree already shows where the next summon lands.
+///
 /// `AppDelegate` owns it, so the router (and with it the place) outlives
-/// the hosting tree's release after 30 s hidden: a rebuilt panel restores
+/// the hosting tree when memory pressure drops it: a rebuilt panel restores
 /// from here. Foundation-only; `Tests/PanelLifecycleTests.swift` drives the
 /// dwell with explicit times.
 @MainActor
@@ -39,17 +42,27 @@ final class PanelPlace {
         dwelled = place
     }
 
+    /// Hidden: the router goes to the dwelled place at once.
     func dismissed(at now: Date = Date()) {
-        if hiddenAt == nil { hiddenAt = now }
+        guard hiddenAt == nil else { return }
+        hiddenAt = now
+        router.restore(dwelled)
     }
 
-    /// A summon: the dwelled place, or Home after `homeAfter` hidden.
-    func presented(at now: Date = Date()) {
-        defer { hiddenAt = nil }
-        if let hiddenAt, now.timeIntervalSince(hiddenAt) > homeAfter {
-            dwelled = .home
-            anchors = [:]
-        }
+    /// Hidden past `homeAfter`, the place is Home; before that, nothing changes.
+    func expire(at now: Date = Date()) {
+        guard let hiddenAt, now.timeIntervalSince(hiddenAt) > homeAfter,
+              dwelled != .home || !anchors.isEmpty else { return }
+        dwelled = .home
+        anchors = [:]
         router.restore(dwelled)
+    }
+
+    /// A summon: the dwelled place, or Home after `homeAfter` hidden. Both
+    /// are normally where the router already stands.
+    func presented(at now: Date = Date()) {
+        expire(at: now)
+        if hiddenAt == nil { router.restore(dwelled) }
+        hiddenAt = nil
     }
 }

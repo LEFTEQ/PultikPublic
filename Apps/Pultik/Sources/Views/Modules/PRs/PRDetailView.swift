@@ -37,7 +37,7 @@ struct PRWorkbench: View, Equatable {
     /// The list's row: its title, glyph and page until the conversation lands.
     let object: ModuleObject
     @Environment(ModuleRouter.self) private var router
-    @Environment(\.panelIsPresented) private var presented
+    @PanelPresented private var presented
     /// False while staged: mounted, not the detail on screen.
     @Environment(\.bodyShown) private var onScreen
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -174,8 +174,8 @@ struct PRWorkbench: View, Equatable {
                 }
             }
         }
-        .task(id: LoadKey(ref: ref, attempt: attempt, confirmed: store.ciConfirmed[ref] ?? 0,
-                          revision: store.prVerbRevision[ref] ?? 0, onScreen: onScreen)) { await load() }
+        .onEntering(LoadKey(ref: ref, attempt: attempt, confirmed: store.ciConfirmed[ref] ?? 0,
+                            revision: store.prVerbRevision[ref] ?? 0, onScreen: onScreen)) { await load() }
         .onChange(of: onScreen, initial: true) { was, now in
             if now {
                 router.setTabs(PRTab.allCases.map(\.rawValue))
@@ -1168,7 +1168,7 @@ struct RunBadgeView: View {
     let badge: RunBadge
     var focused = false
     let action: () -> Void
-    @Environment(\.panelIsPresented) private var presented
+    @PanelPresented private var presented
     /// A staged workbench's badge keeps no clock: it would re-render every second.
     @Environment(\.bodyShown) private var bodyShown
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

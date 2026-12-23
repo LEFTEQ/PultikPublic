@@ -50,7 +50,7 @@ enum BulkRowState: Equatable {
 }
 
 /// The batch each module last ran (bulk D3). It lives outside the view tree,
-/// so a long Revive or Stop lands through a hidden pane and the 30 s tree
+/// so a long Revive or Stop lands through a hidden pane and the 30 s hidden
 /// release, and its outcomes outlive the rows a refresh takes away.
 @MainActor
 @Observable

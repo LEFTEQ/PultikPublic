@@ -91,7 +91,7 @@ struct CanvasPage: View {
             .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.tile, style: .continuous))
             .focusRing(entered, radius: Theme.Radius.tile)
             // The Map reads its topology and live map on entering, never polled (D10).
-            .task(id: slot == .estateMap && active) {
+            .onEntering(slot == .estateMap && active) {
                 if slot == .estateMap, active { await store.enterEstateMap() }
             }
     }

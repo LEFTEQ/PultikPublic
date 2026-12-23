@@ -33,7 +33,7 @@ one C module, `CCanvas`.
   host forwards `.moved` and `.exited` through a tracking area. Points are the view's, flipped.
 - Every surface draws on one shared device (`CanvasSurface`): the GPU and the text system are
   built by the first attach and kept across detaches, so switching canvases builds none. The
-  app's 30 s tree release calls `CanvasSurface.release()` after dropping its engines; `builds`
+  app's 30 s hidden release calls `CanvasSurface.release()` after dropping its engines; `builds`
   and `live` are the panel driver's check. Main thread only.
 - The package links nothing. Pultík links `libpultik_ffi.a`, the one Rust archive with
   code-core's ABI and this one (`cargo xtask umbrella-check` proves every function exported).

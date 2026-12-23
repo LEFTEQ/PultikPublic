@@ -51,8 +51,8 @@ struct ProdDeploymentDetail: View {
             }
             links
         }
-        .task(id: card.key) { await loadDetail() }
-        .task(id: sources) { await loadReleases() }
+        .onEntering(card.key) { await loadDetail() }
+        .onEntering(sources) { await loadReleases() }
     }
 
     // MARK: - Loading

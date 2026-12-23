@@ -383,7 +383,7 @@ struct RunGraphView: View {
                     .font(Theme.Typo.meta).foregroundStyle(Theme.ink3)
             }
         }
-        .task(id: runID) { await store.loadRunDetail(host: host, runID: runID) }
+        .onEntering(runID) { await store.loadRunDetail(host: host, runID: runID) }
     }
 
     /// Top-level nodes by depth: a node runs in the wave after the latest

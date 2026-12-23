@@ -130,7 +130,7 @@ struct MachineDetail: View {
                 day(history)
             }
         }
-        .task(id: server.id) { await store.loadMachineHistory(server) }
+        .onEntering(server.id) { await store.loadMachineHistory(server) }
     }
 
     private func cpu(_ history: MachineHistory?) -> some View {

@@ -41,7 +41,7 @@ struct TimelineCanvas: NSViewRepresentable {
 
     func updateNSView(_ view: CanvasView, context: Context) {
         TimelineStage.shared.mount(view, slot: slot)
-        view.setActive(active && context.environment.panelIsPresented)
+        view.setActive(active && context.environment.panelSession?.isPresented == true)
     }
 
     static func dismantleNSView(_ view: CanvasView, coordinator _: ()) {

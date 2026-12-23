@@ -77,7 +77,7 @@ struct ProdMatrixPage: View {
             .padding(.top, 12)
             .padding(.bottom, 10)
         }
-        .task { await store.refreshShelf() }
+        .onEntering(true) { await store.refreshShelf() }
     }
 
     /// The apps shelf's latest releases, one row per version; hidden while

@@ -3,23 +3,32 @@ import SwiftUI
 
 /// Show/hide lifecycle signal for the warm panel.
 ///
-/// The panel is retained between quick summons and released after an idle
-/// grace period. `onAppear`/`onDisappear` therefore do not fire on every
-/// open; views drive their per-open work off this instead: `generation` bumps
-/// on every present, `isPresented` drops on dismiss.
+/// The panel is built once and kept. `onAppear`/`onDisappear` therefore do
+/// not fire on every open; views drive their per-open work off this instead:
+/// `generation` bumps on every present, `isPresented` drops on dismiss.
+/// It travels the environment as the object (`panelSession`), so a summon
+/// changes no environment value and re-runs only the views that ask it.
 @MainActor
 @Observable
 final class PanelSession {
     private(set) var isPresented = false
     /// Bumped on every present — `.onChange(of: generation)` is the per-open hook.
     private(set) var generation = 0
+    /// Bumped by a present after `visitGap` hidden: what a view reads once "on
+    /// entering" is read again then, never on every glance (`onEntering`).
+    private(set) var visit = 0
+    static let visitGap: TimeInterval = 30
+    @ObservationIgnored private var hiddenAt: Date?
 
-    func markPresented() {
+    func markPresented(at now: Date = Date()) {
+        if let hiddenAt, now.timeIntervalSince(hiddenAt) >= Self.visitGap { visit += 1 }
+        hiddenAt = nil
         generation += 1
         isPresented = true
     }
 
-    func markDismissed() {
+    func markDismissed(at now: Date = Date()) {
+        hiddenAt = now
         isPresented = false
     }
 }
@@ -94,10 +103,10 @@ final class PanelMetrics {
 /// look NSPopover can't do (no arrow, full-bleed vibrancy, rounded corners).
 /// Nonactivating so opening it never steals focus from the frontmost app.
 ///
-/// Warm between quick summons: created on demand and reused across summons —
-/// `close()` here means "order out", never "destroy". The expensive part of a
-/// summon was constructing + first-layouting the whole SwiftUI tree; keeping
-/// the window alive turns ⌥Space into a plain order-front.
+/// Created once, off screen, and reused across summons — `close()` here means
+/// "order out", never "destroy". The expensive part of a summon was
+/// constructing + first-layouting the whole SwiftUI tree; keeping the window
+/// alive and laid out turns ⌥Space into a plain order-front.
 @MainActor
 final class StatusPanel: NSPanel {
     private var clickMonitor: Any?
@@ -275,15 +284,26 @@ final class StatusPanel: NSPanel {
         present(takeKey: takeKey)
     }
 
-    /// Run the first layout while the newly created panel is still hidden.
-    /// Subsequent warm summons only re-measure the existing tree.
+    /// Lay the hidden panel out for the screen a summon would open on now: the
+    /// first layout after it is created, and none at all while that screen's
+    /// frame is the one it already has.
     func prewarm() {
+        guard !isVisible else { return }
         PanelMetrics.shared.update(for: NSScreen.main)
         applyInitialSize()
     }
 
-    /// Drop both hosting references and the AppKit content after the idle
-    /// grace period. AppDelegate creates a fresh panel on the next summon.
+    /// Bring the hidden tree up to date. An ordered-out window has no display
+    /// cycle of its own, so what the stores publish meanwhile would otherwise
+    /// be laid out by the next summon, in front of its first frame.
+    func settle() {
+        guard !isVisible, hostingController != nil else { return }
+        hostingController.view.layoutSubtreeIfNeeded()
+        displayIfNeeded()
+    }
+
+    /// Drop both hosting references and the AppKit content under critical memory
+    /// pressure. AppDelegate creates a fresh panel once it eases, or on a summon.
     func discardContent() {
         guard !isVisible else { return }
         sizeObservation = nil
@@ -293,14 +313,15 @@ final class StatusPanel: NSPanel {
         contentView = nil
     }
 
-    /// Presentation: the container hides the content from AppKit's
-    /// auto-sizing, so the opening size is measured here — synchronously is
-    /// fine, nothing is mid-layout before the window is on screen.
+    /// The container hides the content from AppKit's auto-sizing, so the
+    /// window takes its size here. The panel is one fixed frame
+    /// (`PanelMetrics.panelSize`): it is never measured, which cost a whole
+    /// layout pass per summon, and a frame it already has is left alone.
     private func applyInitialSize() {
+        let size = clampedToScreen(PanelMetrics.shared.panelSize)
+        guard abs(frame.width - size.width) >= 0.5 || abs(frame.height - size.height) >= 0.5 else { return }
+        setContentSize(size)
         hostingController.view.layoutSubtreeIfNeeded()
-        let size = hostingController.view.fittingSize
-        guard size.width > 0, size.height > 0 else { return }
-        setContentSize(clampedToScreen(size))
     }
 
     /// The window never exceeds the working area of the screen it is on. The

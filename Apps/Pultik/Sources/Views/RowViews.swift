@@ -1,20 +1,15 @@
+import Links
 import SwiftUI
-
-private struct PanelPresentedEnvironmentKey: EnvironmentKey {
-    static let defaultValue = false
-}
 
 private struct BodyShownEnvironmentKey: EnvironmentKey {
     static let defaultValue = true
 }
 
 extension EnvironmentValues {
-    /// The warm panel remains mounted while ordered out. Indefinite effects
-    /// must respect this value or they keep the whole hidden tree rendering.
-    var panelIsPresented: Bool {
-        get { self[PanelPresentedEnvironmentKey.self] }
-        set { self[PanelPresentedEnvironmentKey.self] = newValue }
-    }
+    /// The panel's show/hide signal, by reference: read it through
+    /// `@PanelPresented` and `onEntering`. As a Bool in the environment, each
+    /// summon had SwiftUI re-check every view of the panel (2026-12-23).
+    @Entry var panelSession: PanelSession?
 
     /// A warm module body mounted but not displayed (D4) draws at opacity 0,
     /// and SwiftUI still renders whatever animates in it — every frame.
@@ -25,14 +20,53 @@ extension EnvironmentValues {
 
     /// A row's click (stay in Pultík S1): the panel opens the object's detail
     /// (or the row's own ↵ in the global results). Nil outside the panel.
-    var openRow: ((String) -> Void)? {
-        get { self[OpenRowEnvironmentKey.self] }
-        set { self[OpenRowEnvironmentKey.self] = newValue }
+    @Entry var openRow: RowOpener?
+}
+
+/// The warm panel remains mounted while ordered out. Indefinite effects and
+/// polls must respect this value or they run on in the hidden tree.
+@MainActor
+@propertyWrapper
+struct PanelPresented: DynamicProperty {
+    @Environment(\.panelSession) private var session
+    var wrappedValue: Bool { session?.isPresented ?? false }
+}
+
+extension View {
+    /// `.task(id:)` for what a view reads on entering. The panel's tree outlives its
+    /// visits, so coming back after a while reads it again too (`PanelSession.visit`).
+    func onEntering(_ id: some Equatable, _ read: @escaping @MainActor () async -> Void) -> some View {
+        modifier(OnEntering(id: id, read: read))
     }
 }
 
-private struct OpenRowEnvironmentKey: EnvironmentKey {
-    static let defaultValue: ((String) -> Void)? = nil
+private struct OnEntering<ID: Equatable>: ViewModifier {
+    @Environment(\.panelSession) private var session
+    let id: ID
+    let read: @MainActor () async -> Void
+
+    private struct Key: Equatable {
+        let id: ID
+        let visit: Int
+    }
+
+    func body(content: Content) -> some View {
+        content.task(id: Key(id: id, visit: session?.visit ?? 0)) { await read() }
+    }
+}
+
+/// The panel's `openRow` for its rows, one object for the panel's life: a
+/// closure would be a new environment value on every pass of the root.
+@MainActor
+final class RowOpener {
+    var open: (String) -> Void = { _ in }
+    /// `pultik://` links in a description, held for the same reason.
+    var link: (PultikLink) -> Void = { _ in }
+    private(set) lazy var openURL = OpenURLAction { [weak self] url in
+        guard let self, let link = PultikLink(url) else { return .systemAction }
+        self.link(link)
+        return .handled
+    }
 }
 
 // MARK: - Shared row chrome
@@ -62,7 +96,7 @@ private struct RowChrome: ViewModifier {
             }
             .contentShape(Rectangle())
             .onHover { hovering = $0 }
-            .onTapGesture { openRow?(id) }
+            .onTapGesture { openRow?.open(id) }
     }
 }
 

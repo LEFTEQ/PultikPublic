@@ -7,7 +7,7 @@ import Observation
 // zoomed out — merged and deduped across pages, held in a byte-bounded LRU,
 // the newest 24 h persisted through `QueryRepository` for an instant first
 // paint, and dropped by a generation-guarded `purge()` at the panel's 30 s
-// tree release. Swift owns the data; the Rust timeline owns marks, layout and
+// hidden release. Swift owns the data; the Rust timeline owns marks, layout and
 // drawing (it reads `TimelineWindow`). Foundation-only:
 // `tools/test-foundation.sh` builds it.
 
@@ -364,7 +364,7 @@ final class TimelinePages {
         }
     }
 
-    /// Drops every loaded page (the panel's 30 s tree release). A load in
+    /// Drops every loaded page (the panel's 30 s hidden release). A load in
     /// flight across it finds another generation and writes nothing; the
     /// snapshots stay on disk for the next first paint.
     func purge() {

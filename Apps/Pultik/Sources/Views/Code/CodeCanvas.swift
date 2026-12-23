@@ -532,7 +532,7 @@ struct CodeCanvas: NSViewRepresentable {
         view.anchor = anchor
         // A warm hidden body or a hidden panel holds no target on the device.
         let shown = context.environment.bodyShown
-        view.setDrawing(context.environment.panelIsPresented && shown)
+        view.setDrawing(context.environment.panelSession?.isPresented == true && shown)
         if let reveal, reveal.serial != coordinator.revealSerial {
             coordinator.revealSerial = reveal.serial
             // A line waits for the canvas's first size: the next turn has it.

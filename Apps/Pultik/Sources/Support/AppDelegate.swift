@@ -38,8 +38,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The menu bar flips light/dark without any store change; a coloured
     /// icon (prod dots) resolves `.primary` at render time, so re-render then.
     private var appearanceObservation: NSKeyValueObservation?
-    /// Warm between quick summons, released after 30 seconds hidden.
+    /// Built in the background after launch and kept, laid out and current, for the app's
+    /// life: a summon only orders it in. Critical memory pressure alone drops it (`releasePanel`).
     private var panel: StatusPanel?
+    private var memoryPressure: DispatchSourceMemoryPressure?
     private let panelSession = PanelSession()
     /// Where a summon lands (stay in Pultík D1): the router lives here, not
     /// in the view, so the place survives the hosting tree's release.
@@ -62,7 +64,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Run after response decoding locals and autoreleased objects
             // leave scope; only the headless monitor trims between polls.
             DispatchQueue.main.async {
-                guard let self, self.panel == nil else { return }
+                guard let self, !self.panelSession.isPresented else { return }
+                // The hidden tree draws what just landed now, not at the next summon.
+                self.panel?.settle()
                 malloc_zone_pressure_relief(nil, 0)
             }
         }
@@ -108,7 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         updateIcon()
 
-        // Build the panel on demand. Background monitoring needs no view tree.
+        prewarmPanel()
 
         #if DEBUG
         // Remote control for hands-off verification (tools/panel-drive.sh).
@@ -195,6 +199,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Panel
 
+    /// Builds the panel off the first summon's back, once launch has settled; laid out again
+    /// whenever the screen a summon would open on changes, so that never waits for the key either.
+    private func prewarmPanel() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in _ = self?.warmPanel() }
+        let refit: @Sendable (Notification) -> Void = { _ in
+            Task { @MainActor in
+                guard let delegate = AppDelegate.shared, !delegate.panelSession.isPresented else { return }
+                delegate.panel?.prewarm()
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main, using: refit)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main, using: refit)
+
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, let event = self.memoryPressure?.data, !self.panelSession.isPresented else { return }
+                if event.contains(.critical) { self.releasePanel() } else { _ = self.warmPanel() }
+            }
+        }
+        source.resume()
+        memoryPressure = source
+    }
+
     /// The panel, building it on demand. The view drives
     /// its per-open lifecycle off `panelSession` (see PanelSession) — the
     /// window's `onClose` is the one funnel every dismiss path (Esc, click
@@ -211,30 +241,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func panelDidClose() {
         guard panelSession.isPresented else { return }
         panelSession.markDismissed()
-        let generation = panelSession.generation
-        // A quick reopening invalidates this release, including when another
-        // dismiss happens before the older deadline. No view data is captured.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
-            guard let self, !self.panelSession.isPresented,
-                  self.panelSession.generation == generation else { return }
-            autoreleasepool {
-                self.panel?.discardContent()
-                self.panel = nil
-            }
-            // Timeline pages go with the tree that drew them (vt-7781 D10),
-            // and the canvases' engines with their GPU devices.
-            self.store.releaseTimelines()
-            TimelineStage.shared.release()
-            // Return freed view allocations to macOS instead of retaining
-            // tens of MiB of empty allocator pages until memory pressure.
-            // Highlight runs stay (instant PR open): a diff reopened after
-            // the release draws in colour at once, and the cache is bounded.
-            Task {
-                await SymbolIndex.shared.purge()
-                await MainActor.run { _ = malloc_zone_pressure_relief(nil, 0) }
-            }
-            malloc_zone_pressure_relief(nil, 0)
+        // Reset and laid out now, while nobody waits.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.panelSession.isPresented else { return }
+            self.panel?.settle()
         }
+        // A quick reopening invalidates both, including when another
+        // dismiss happens before the older deadline. No view data is captured.
+        whileHidden(after: 30) { $0.releaseCanvases() }
+        whileHidden(after: store.homeAfter + 1) {
+            $0.panelPlace.expire()
+            $0.panel?.settle()
+        }
+    }
+
+    /// Runs `work` once the panel has stayed hidden for `seconds` since this dismiss.
+    private func whileHidden(after seconds: TimeInterval, _ work: @escaping @MainActor (AppDelegate) -> Void) {
+        let generation = panelSession.generation
+        DispatchQueue.main.asyncAfter(wallDeadline: .now() + seconds) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.panelSession.isPresented,
+                      self.panelSession.generation == generation else { return }
+                work(self)
+            }
+        }
+    }
+
+    /// Critical memory pressure: the hidden tree goes too, and is built again once it eases.
+    func releasePanel() {
+        autoreleasepool {
+            panel?.discardContent()
+            panel = nil
+        }
+        releaseCanvases()
+    }
+
+    /// What a hidden panel need not hold: the tree stays, its canvases let go of their engines
+    /// and take them again from the feeds when it next shows.
+    private func releaseCanvases() {
+        // Timeline pages go (vt-7781 D10), and the canvases' engines with
+        // their GPU devices.
+        store.releaseTimelines()
+        TimelineStage.shared.release()
+        // Return freed view allocations to macOS instead of retaining
+        // tens of MiB of empty allocator pages until memory pressure.
+        // Highlight runs stay (instant PR open): a diff reopened after
+        // the release draws in colour at once, and the cache is bounded.
+        Task {
+            await SymbolIndex.shared.purge()
+            await MainActor.run { _ = malloc_zone_pressure_relief(nil, 0) }
+        }
+        malloc_zone_pressure_relief(nil, 0)
     }
 
     @objc private func togglePanel(_ sender: Any?) {
@@ -247,18 +304,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        panelSession.markPresented()
         // Status-item click anchors under the item; the ⌥Space summon opens
         // Spotlight-style, centered on the focused screen.
-        if sender != nil, let button = statusItem?.button {
-            panel.show(under: button)
-        } else {
-            panel.showCentered()
+        present(panel) {
+            if sender != nil, let button = statusItem?.button {
+                panel.show(under: button)
+            } else {
+                panel.showCentered()
+            }
         }
         #if DEBUG
         debugLastSummonMilliseconds = (ProcessInfo.processInfo.systemUptime - started) * 1000
         #endif
-        Task { await store.refreshIfStale() }
+    }
+
+    /// A summon puts the finished picture on screen, then does its per-open work: the hidden
+    /// tree already stands where it opens, so nothing it re-reads may hold back the first frame.
+    private func present(_ panel: StatusPanel, show: () -> Void) {
+        // Normally a no-op; a Mac that slept past the timeout catches up here.
+        panelPlace.expire()
+        // A notification or a link lands on what it names: its frame is the first one.
+        let landing = pendingProdKey != nil || pendingLink != nil
+        if landing { panelSession.markPresented() }
+        show()
+        CATransaction.flush()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, panel.isVisible else { return }
+            if !self.panelSession.isPresented { self.panelSession.markPresented() }
+            Task { await self.store.refreshIfStale() }
+        }
     }
 
     /// A notification click: the panel opens (never toggles shut) with
@@ -325,6 +399,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return pendingLink
     }
 
+    /// A text field of the panel holds its keys: what is typed next lands in it.
+    var panelFieldFocused: Bool { panel?.firstResponder is NSTextView }
+
     func closePanel() {
         guard let panel, panel.isVisible else { return }
         panel.close()
@@ -361,7 +438,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "badgeAlertCount": store.badgeAlertCount,
             "badgeAlertCritical": store.badgeAlertCritical,
             "unseenFiringCount": store.unseenFiringCount,
-            // vt-7781 D10: the canvases' engines live only until the tree's release.
+            // vt-7781 D10: the canvases' engines live only until the hidden release.
             "timelineEngines": TimelineStage.shared.debugEngines,
         ], to: path)
     }
@@ -374,22 +451,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func debugShowPanel(on screen: String? = nil) {
         let started = ProcessInfo.processInfo.systemUptime
         let panel = warmPanel()
-        if !panel.isVisible { panelSession.markPresented() }
+        // A bench on the screen the operator is using: laid out and committed like any
+        // summon, but transparent and click-through.
+        if ProcessInfo.processInfo.environment["PULTIK_GHOST_PANEL"] == "1" {
+            panel.alphaValue = 0
+            panel.ignoresMouseEvents = true
+        }
         let screens = NSScreen.screens
         if let screen, !screen.isEmpty { debugTestScreen = screen }
         let wanted = debugTestScreen ?? PanelTestDisplay.launchScreen
         let preferredScreen = PanelTestDisplay.preferredIndex(in: screens.map(\.localizedName), wanted: wanted)
             .map { screens[$0] }
-        panel.showCentered(on: preferredScreen, takeKey: false)
+        present(panel) { panel.showCentered(on: preferredScreen, takeKey: false) }
         debugLastSummonMilliseconds = (ProcessInfo.processInfo.systemUptime - started) * 1000
-        Task { await store.refreshIfStale() }
     }
+
 
     /// PanelDriver `capture`: the panel's own window to a PNG.
     func debugCapturePanel(to path: String) {
         guard let panel, panel.isVisible else {
             NSLog("pultik: debug capture — panel is not open")
             return
+        }
+        if panel.alphaValue == 0 {
+            // `PULTIK_GHOST_PANEL`: seen for as long as the capture takes.
+            panel.alphaValue = 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { panel.alphaValue = 0 }
         }
         // Popovers (Clear this) live in their own windows; composite them over the panel.
         let popovers = NSApp.windows.filter { $0.isVisible && String(describing: type(of: $0)).contains("Popover") }

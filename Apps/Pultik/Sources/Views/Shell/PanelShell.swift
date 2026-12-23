@@ -9,7 +9,7 @@ struct PanelShell<Field: View, Content: View, Footer: View>: View {
     /// The strip's lift: the entered module, Home at rest, none on results.
     let current: PanelModule?
     let scope: SearchScope?
-    let signals: [PanelModule: ModuleSignal]
+    let signals: () -> [PanelModule: ModuleSignal]
     var showsHints: () -> Bool = { true }
     let onSelectModule: (PanelModule) -> Void
     var order: [PanelModule] = PanelModule.allCases
@@ -26,7 +26,7 @@ struct PanelShell<Field: View, Content: View, Footer: View>: View {
                     field()
                 }
             } strip: {
-                ModuleStrip(current: current, signals: signals, onSelect: onSelectModule, order: order)
+                LiveStrip(current: current, signals: signals, onSelect: onSelectModule, order: order)
             }
             .background(
                 GeometryReader { proxy in
@@ -62,6 +62,19 @@ struct PanelShell<Field: View, Content: View, Footer: View>: View {
         // resizes it.
         .frame(width: PanelMetrics.shared.panelSize.width, height: PanelMetrics.shared.panelSize.height)
         .modifier(PanelChrome())
+    }
+}
+
+/// The strip over the stores its signals read, which land every second (the
+/// fans' tick) while the panel is up: read here, never by the panel's root.
+private struct LiveStrip: View {
+    let current: PanelModule?
+    let signals: () -> [PanelModule: ModuleSignal]
+    let onSelect: (PanelModule) -> Void
+    let order: [PanelModule]
+
+    var body: some View {
+        ModuleStrip(current: current, signals: signals(), onSelect: onSelect, order: order)
     }
 }
 

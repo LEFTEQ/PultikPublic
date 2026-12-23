@@ -1,22 +1,19 @@
 import SwiftUI
 
-/// Everything in the centre column that sits OUTSIDE the capped list — the
-/// palette, its hairline, and the pinned prod/links strips. Summed, not maxed:
-/// these are stacked siblings, and the cap has to leave room for all of them.
-struct CentreChromeKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value += nextValue()
-    }
+/// Everything in the centre column that sits OUTSIDE the capped list. Their
+/// heights are summed, not maxed: these are stacked siblings, and the cap has
+/// to leave room for all of them.
+enum CentreChrome {
+    case commands, links
 }
 
 private extension View {
-    func measuringCentreChrome() -> some View {
-        background(
-            GeometryReader { proxy in
-                Color.clear.preference(key: CentreChromeKey.self, value: proxy.size.height)
-            }
-        )
+    /// Each strip reports its own height. A size preference observed on the
+    /// column was reduced over all of Home on every update: the largest single
+    /// cost of a summon after the tree's own build (2026-12-23).
+    func measured(as part: CentreChrome, in heights: Binding<[CentreChrome: CGFloat]>) -> some View {
+        onGeometryChange(for: CGFloat.self) { $0.size.height.rounded() } action: { heights.wrappedValue[part] = $0 }
+            .onDisappear { heights.wrappedValue[part] = nil }
     }
 }
 
@@ -98,7 +95,7 @@ extension StatusPanelView {
     /// pinned strips stacked around it (D4 — the old 560 pt design cap and
     /// the tallest-side stretch went with content sizing).
     var centreCap: CGFloat {
-        max(160, columnBudget - centreChrome)
+        max(160, columnBudget - centreChrome.values.reduce(0, +))
     }
 
     /// The right rail's stacked sections — extracted so the scroller can be
@@ -240,7 +237,7 @@ extension StatusPanelView {
     var centerColumn: some View {
         VStack(spacing: 0) {
             // The search lives in the top bar (D11's decided chrome).
-            if !homeAtRest { commandResults.measuringCentreChrome() }
+            if !homeAtRest { commandResults.measured(as: .commands, in: $centreChrome) }
 
             // At rest the first two never apply, so Home stays the one tree
             // it is when shown: coming back to it is a flip, not a rebuild.
@@ -286,15 +283,8 @@ extension StatusPanelView {
             // searching — they are search results there; at rest they sit at
             // the right rail's foot. Prod issues moved to the rail (2026-09-27).
             if !homeAtRest, activeMode == nil, activeProject == nil, searchActive {
-                linksStrip.measuringCentreChrome()
+                linksStrip.measured(as: .links, in: $centreChrome)
             }
-        }
-        // The chrome's height is observed here, where it is measured: at the
-        // root, the panel reduced this preference over its whole tree on
-        // every update (the hottest app frame while stepping through PRs).
-        .onPreferenceChange(CentreChromeKey.self) { value in
-            let rounded = value.rounded()
-            if abs(rounded - centreChrome) >= 1 { centreChrome = rounded }
         }
         .overlay(alignment: .top) {
             // Slash verbs and palette modes float OVER the list on glass —

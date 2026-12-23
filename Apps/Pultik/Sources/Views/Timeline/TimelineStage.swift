@@ -51,7 +51,7 @@ enum CanvasSlot: String, CaseIterable, Sendable {
 /// The canvases' engines (vt-7781 WP5, vt-7727 D10): one per canvas view,
 /// made when its canvas first mounts and fed from the data Swift holds
 /// (`Feed`), so a canvas remounted by ⇥ keeps its camera and selection. The
-/// keys reach the shown one through `perform`. The panel's 30 s tree release
+/// keys reach the shown one through `perform`. The panel's 30 s hidden release
 /// drops every engine with its GPU device (`release`); the next show makes
 /// them again from the feeds.
 @MainActor
@@ -337,7 +337,7 @@ final class TimelineStage {
         hooks[slot]?.wanted(wanted)
     }
 
-    /// The panel's tree release (30 s hidden, vt-7727 D10): every engine goes,
+    /// The panel's hidden release (30 s, vt-7727 D10): every engine goes,
     /// then the shared GPU device; the feeds stay for the next show.
     func release() {
         for canvas in canvases.values.compactMap(\.canvas) { canvas.use(nil) }

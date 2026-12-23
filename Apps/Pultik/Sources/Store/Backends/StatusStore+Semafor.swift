@@ -271,7 +271,7 @@ extension StatusStore {
         }
     }
 
-    /// The panel's 30 s tree release: every loaded page goes (the 24 h
+    /// The panel's 30 s hidden release: every loaded page goes (the 24 h
     /// snapshots stay on disk), and so does the replay.
     func releaseTimelines() {
         timelineVisibility = nil

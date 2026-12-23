@@ -423,7 +423,7 @@ public final class CanvasView: NSView {
 /// Main-thread only, like the device.
 @MainActor
 public enum CanvasSurface {
-    /// The panel's tree release (30 s hidden): the device goes; the next attach builds it again.
+    /// The panel's hidden release (30 s): the device goes; the next attach builds it again.
     public static func release() {
         canvas_surface_release()
     }
