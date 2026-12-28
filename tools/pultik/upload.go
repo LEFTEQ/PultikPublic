@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -24,6 +27,14 @@ var (
 	uploadHeaderLimit = 5 * time.Minute
 	// uploadProgressEvery paces the progress line; a shorter upload prints none.
 	uploadProgressEvery = 5 * time.Second
+	// publishRetryDefault is the wait before release.json is sent again when
+	// the shelf's Retry-After is missing or names no time ahead.
+	publishRetryDefault = 10 * time.Second
+	// publishRetryCap bounds one wait, so a wild Retry-After cannot hang a ship.
+	publishRetryCap = time.Minute
+	// publishRetryLimit bounds all the waits for one release together. The shelf
+	// works on a release for at most 10 minutes per release.json.
+	publishRetryLimit = 15 * time.Minute
 	// progressOut is stderr, never uiOut: under --json stdout carries the
 	// result object alone.
 	progressOut io.Writer = os.Stderr
@@ -143,4 +154,68 @@ func (b *meteredBody) Read(p []byte) (int, error) {
 		b.meter.eof.Store(true)
 	}
 	return n, err
+}
+
+// answerError is the server's answer to an upload when it is not a 2xx.
+type answerError struct {
+	code       int
+	status     string // "503 Service Unavailable"
+	body       string // the start of the body
+	retryAfter string // the Retry-After header as it came
+}
+
+func (e *answerError) Error() string { return e.status + ": " + e.body }
+
+// line is the answer on one line, without a proxy's own HTML page.
+func (e *answerError) line() string {
+	if e.body == "" || strings.HasPrefix(e.body, "<") {
+		return e.status
+	}
+	return strings.Join(strings.Fields(e.Error()), " ")
+}
+
+// publishRelease puts release.json, the last PUT of a ship. The shelf answers
+// it with 503 while it still takes the uploaded files into its store or cannot
+// reach the store, and its proxy answers 502 or 504 while the shelf restarts.
+// The same bytes sent again find the release out, so those three wait and go
+// again until publishRetryLimit. Any other answer is final, a 409 above all:
+// another build is published under that version.
+func publishRelease(token, url string, body []byte) error {
+	start := time.Now()
+	for {
+		err := putJSON(token, url, body)
+		var answer *answerError
+		if !errors.As(err, &answer) {
+			return err
+		}
+		switch answer.code {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		default:
+			return err
+		}
+		wait := retryWait(answer.retryAfter, time.Now())
+		if waited := time.Since(start); waited+wait > publishRetryLimit {
+			return fmt.Errorf("the release is not out after %s; the shelf's last answer: %s. The files are uploaded, and running the same ship again is safe",
+				waited.Round(time.Second), answer.line())
+		}
+		fmt.Fprintf(progressOut, "%s  … not out yet, sending release.json again in %s (%s)%s\n",
+			dim, wait.Round(time.Second), answer.line(), reset)
+		time.Sleep(wait)
+	}
+}
+
+// retryWait reads a Retry-After header, seconds or an HTTP date, as the wait
+// from now: at most publishRetryCap, and publishRetryDefault when the header
+// names no time ahead.
+func retryWait(header string, now time.Time) time.Duration {
+	var wait time.Duration
+	if secs, err := strconv.Atoi(header); err == nil {
+		wait = time.Duration(min(secs, int(publishRetryCap/time.Second))) * time.Second
+	} else if at, err := http.ParseTime(header); err == nil {
+		wait = at.Sub(now)
+	}
+	if wait <= 0 {
+		return publishRetryDefault
+	}
+	return min(wait, publishRetryCap)
 }

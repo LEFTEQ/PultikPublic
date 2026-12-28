@@ -727,7 +727,7 @@ func uploadShip(s stagedShip, version string, o shipOpts) (shipResult, error) {
 	}
 	step("publishing release")
 	body, _ := json.Marshal(rel)
-	if err := putJSON(token, fmt.Sprintf("%s/api/releases/%s/%s", baseURL(), m.App, version), body); err != nil {
+	if err := publishRelease(token, fmt.Sprintf("%s/api/releases/%s/%s", baseURL(), m.App, version), body); err != nil {
 		return shipResult{}, err
 	}
 	ok("shipped — it's on the counter")
@@ -1574,7 +1574,10 @@ func doUpload(req *http.Request) error {
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 500))
-		return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
+		return &answerError{
+			code: resp.StatusCode, status: resp.Status,
+			body: strings.TrimSpace(string(b)), retryAfter: resp.Header.Get("Retry-After"),
+		}
 	}
 	return nil
 }
